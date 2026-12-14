@@ -28,6 +28,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
+BOT_VERSION = "3.1"
+# SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
+# а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
+SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
 
 # Поля сбора данных: (ключ, название)
 FIELDS = [
@@ -323,11 +327,19 @@ class AnnounceBot(discord.Client):
         super().__init__(intents=discord.Intents.default())
         self.tree = app_commands.CommandTree(self)
         self.store = Store(DATA_FILE)
+        self._guilds_synced = False
 
     async def setup_hook(self):
         self.tree.add_command(ann)
         self.tree.add_command(post)
-        await self.tree.sync()
+        log.info("Версия бота: %s. Команды в коде: %s", BOT_VERSION,
+                 ", ".join(f"/{g.name} {' '.join(c.name for c in g.commands)}" for g in (ann, post)))
+        if not SYNC_GUILDS:
+            try:
+                synced = await self.tree.sync()
+                log.info("Глобальные команды синхронизированы: %s", ", ".join(c.name for c in synced))
+            except Exception:
+                log.exception("Не удалось синхронизировать команды")
         # возвращаем к жизни кнопки/меню после перезапуска
         for gid in list(self.store.data):
             st = self.store.cfg(int(gid))["state"]
@@ -335,8 +347,31 @@ class AnnounceBot(discord.Client):
                 self.add_view(CollectView(st), message_id=st["message_id"])
         scheduler.start()
 
+    async def sync_guild(self, guild: discord.Guild) -> bool:
+        try:
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            log.info("Команды синхронизированы на «%s»: %s", guild.name, ", ".join(c.name for c in synced))
+            return True
+        except discord.HTTPException as e:
+            log.error("Не удалось синхронизировать команды на «%s»: %s. Проверьте, что бот приглашён "
+                      "со scope applications.commands.", guild.name, e)
+            return False
+
     async def on_ready(self):
-        log.info("Вошёл как %s", self.user)
+        log.info("Вошёл как %s (версия %s)", self.user, BOT_VERSION)
+        if SYNC_GUILDS and not self._guilds_synced:
+            self._guilds_synced = True
+            results = [await self.sync_guild(g) for g in self.guilds]
+            if results and all(results):
+                try:  # убираем глобальные копии, чтобы команды не дублировались
+                    await self.http.bulk_upsert_global_commands(self.application_id, [])
+                except discord.HTTPException:
+                    log.exception("Не удалось очистить глобальные команды")
+
+    async def on_guild_join(self, guild: discord.Guild):
+        if SYNC_GUILDS:
+            await self.sync_guild(guild)
 
 
 bot = AnnounceBot()
@@ -508,7 +543,7 @@ def build_status(cfg: dict, guild_id: int) -> discord.Embed:
     e.add_field(name="📤 Уже отправлено",
                 value=f"Сбор для: {when(cfg['last_collect'])}\nОбъявление: {when(cfg['last_announce'])}",
                 inline=False)
-    e.set_footer(text="Администраторы сервера имеют доступ ко всем действиям.")
+    e.set_footer(text=f"Версия бота: {BOT_VERSION} · Администраторы сервера имеют доступ ко всем действиям.")
     return e
 
 
