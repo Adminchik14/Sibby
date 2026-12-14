@@ -5,7 +5,9 @@
   за N минут до объявления -> бот шлёт в канал сбора сообщение с тремя меню выбора
   пользователей + кнопка «Зафиксировать» (после нажатия -> «Внести изменения»);
   в назначенное время -> бот отправляет объявление одним сообщением от своего имени:
-  сверху пинги участников из списков, ниже текст объявления.
+  сверху пинги участников из списков, ниже embed с объявлением.
+
+Права на каждое действие настраиваются отдельно (см. /ann access_*).
 """
 import copy
 import json
@@ -27,25 +29,30 @@ log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
 
+# Поля сбора данных: (ключ, название)
 FIELDS = [
     ("warn1", "Предупреждение #1"),
     ("warn2", "Предупреждение #2"),
     ("nopromo", "Без повышения"),
 ]
+ANN_NAMES = {
+    "warn1": "🟥 Предупреждение #1",
+    "warn2": "🟥 Предупреждение #2",
+    "nopromo": "⛔ Без повышения",
+}
 DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 
-DEFAULT_TEMPLATE = (
-    "**Доброго времени суток!**\n"
-    "**День дани — каждое воскресенье, каждую неделю платим налоги в размере 40.000**\n"
-    "\n"
-    "> 🟥 **Предупреждение #1** — `Выдаётся тем, кто не пополнил организацию на 40.000.`\n"
-    "> {warn1}\n"
-    "> 🟥 **Предупреждение #2** — `Выдаваться будет в организации, эти люди не смогут пользоваться "
-    "функционалом семьи, пока не пополнят организацию на 80.000.`\n"
-    "> {warn2}\n"
-    "> 💀💲 **оплата-штрафа** 💲💀\n"
-    "> Без смены фамилии повышения нет: {nopromo}"
-)
+# Действия, на которые настраивается доступ: (ключ, описание)
+ACTIONS = [
+    ("fill_warn1", "Внесение в список «Предупреждение #1»"),
+    ("fill_warn2", "Внесение в список «Предупреждение #2»"),
+    ("fill_nopromo", "Внесение в список «Без повышения»"),
+    ("lock", "Фиксация списков"),
+    ("unlock", "Изменение зафиксированных списков"),
+    ("send_collect", "Досрочная отправка сбора информации"),
+    ("send_announce", "Досрочная отправка объявления"),
+]
+ACTION_LABELS = dict(ACTIONS)
 
 DEFAULTS = {
     "announce_channel": None,
@@ -54,11 +61,28 @@ DEFAULTS = {
     "time": "18:00",
     "lead": 30,              # за сколько минут до объявления слать сбор данных
     "tz": "Europe/Moscow",
-    "template": DEFAULT_TEMPLATE,
+    "embed_title": "💰 День дани",
+    "embed_intro": (
+        "Доброго времени суток!\n"
+        "**Каждое воскресенье, каждую неделю платим налоги в размере 40.000**"
+    ),
+    "embed_colour": "#E74C3C",
+    "embed_footer": "Еженедельное объявление",
+    "embed_image": None,
+    "rules": {
+        "warn1": "Выдаётся тем, кто не пополнил организацию на 40.000.",
+        "warn2": (
+            "Выдаваться будет в организации. Эти люди не смогут пользоваться "
+            "функционалом семьи, пока не пополнят организацию на 80.000."
+        ),
+        "nopromo": "Без смены фамилии повышения нет:",
+    },
     "fallbacks": {k: "*список не предоставлен*" for k, _ in FIELDS},
-    "editor_users": [],
-    "editor_roles": [],
+    "pay_channel": None,     # канал оплаты штрафов (показывается в объявлении)
+    "ping_roles": [],        # роли, которые пингуются над объявлением
+    "access": {a: {"users": [], "roles": []} for a, _ in ACTIONS},
     "use_unfixed": False,    # использовать выбранное, даже если не нажали «Зафиксировать»
+    "collect_ping": True,    # пинговать тех, кто может вносить данные, при создании сбора
     "state": None,           # текущий черновик сбора данных
     "last_collect": "",
     "last_announce": "",
@@ -75,6 +99,18 @@ class Store:
         c = self.data.setdefault(str(guild_id), {})
         for k, v in DEFAULTS.items():
             c.setdefault(k, copy.deepcopy(v))
+        for a, _ in ACTIONS:
+            acc = c["access"].setdefault(a, {"users": [], "roles": []})
+            acc.setdefault("users", [])
+            acc.setdefault("roles", [])
+        # Миграция со старой версии: общий список «редакторов» -> права на внесение/фиксацию/изменение
+        if not c.get("_access_migrated"):
+            c["_access_migrated"] = True
+            eu, er = c.get("editor_users", []), c.get("editor_roles", [])
+            if eu or er:
+                for a in ("fill_warn1", "fill_warn2", "fill_nopromo", "lock", "unlock"):
+                    c["access"][a]["users"] = list(eu)
+                    c["access"][a]["roles"] = list(er)
         return c
 
     def save(self):
@@ -84,16 +120,21 @@ class Store:
 
 
 # ───────────────────────────── вспомогательное ─────────────────────────────
-def can_edit(member: discord.Member, cfg: dict) -> bool:
-    return (
-        member.guild_permissions.administrator
-        or member.id in cfg["editor_users"]
-        or any(r.id in cfg["editor_roles"] for r in member.roles)
-    )
+def has_access(member: discord.Member, cfg: dict, action: str) -> bool:
+    """Администраторы могут всё; остальные — только если указаны в списке действия."""
+    if member.guild_permissions.administrator:
+        return True
+    acc = cfg["access"][action]
+    return member.id in acc["users"] or any(r.id in acc["roles"] for r in member.roles)
 
 
 def mentions(ids) -> str:
     return " ".join(f"<@{i}>" for i in ids)
+
+
+def format_access(acc: dict) -> str:
+    parts = [f"<@&{r}>" for r in acc["roles"]] + [f"<@{u}>" for u in acc["users"]]
+    return " ".join(parts) if parts else "только администраторы"
 
 
 def parse_hhmm(s: str) -> tuple[int, int]:
@@ -120,6 +161,13 @@ def next_announce(cfg: dict) -> datetime:
     raise RuntimeError("не удалось вычислить дату")
 
 
+def key_to_ts(key: str) -> Optional[int]:
+    try:
+        return int(datetime.fromisoformat(key).timestamp())
+    except (ValueError, TypeError):
+        return None
+
+
 def usable_state(cfg: dict, key: Optional[str]) -> Optional[dict]:
     st = cfg["state"]
     if not st:
@@ -131,13 +179,40 @@ def usable_state(cfg: dict, key: Optional[str]) -> Optional[dict]:
     return None
 
 
-def render_announcement(cfg: dict, st: Optional[dict]) -> str:
-    text = cfg["template"]
+# ───────────────────────────── объявление ─────────────────────────────
+def _colour(cfg: dict) -> discord.Colour:
+    try:
+        return discord.Colour(int(cfg["embed_colour"].lstrip("#"), 16))
+    except (ValueError, AttributeError):
+        return discord.Colour(0xE74C3C)
+
+
+def build_announcement(cfg: dict, st: Optional[dict]):
+    """Возвращает (текст с пингами или None, embed)."""
+    e = discord.Embed(
+        title=cfg["embed_title"] or None,
+        description=cfg["embed_intro"] or None,
+        colour=_colour(cfg),
+        timestamp=discord.utils.utcnow(),
+    )
+    ids: list[int] = []
     for field, _ in FIELDS:
-        ids = st.get(field, []) if st else []
-        value = mentions(ids) if ids else cfg["fallbacks"][field]
-        text = text.replace("{" + field + "}", value)
-    return text[:2000]
+        members = st.get(field, []) if st else []
+        people = mentions(members) if members else cfg["fallbacks"][field]
+        rule = cfg["rules"].get(field, "")
+        value = f"{rule}\n\n{people}" if rule else people
+        e.add_field(name=ANN_NAMES[field], value=value[:1024], inline=False)
+        for uid in members:
+            if uid not in ids:
+                ids.append(uid)
+    if cfg["pay_channel"]:
+        e.add_field(name="💳 Оплата штрафов", value=f"<#{cfg['pay_channel']}>", inline=False)
+    if cfg["embed_footer"]:
+        e.set_footer(text=cfg["embed_footer"])
+    if cfg["embed_image"]:
+        e.set_image(url=cfg["embed_image"])
+    pings = [f"<@&{r}>" for r in cfg["ping_roles"]] + [f"<@{u}>" for u in ids]
+    return (" ".join(pings)[:2000] or None), e
 
 
 # ───────────────────────────── интерфейс сбора данных ─────────────────────────────
@@ -162,15 +237,19 @@ def build_embed(st: dict) -> discord.Embed:
     return e
 
 
-async def guard(interaction: discord.Interaction, cfg: dict, st: Optional[dict]) -> bool:
+async def check(interaction: discord.Interaction, cfg: dict, st: Optional[dict], action: str) -> bool:
+    """Проверка состояния сообщения и прав на конкретное действие."""
     if not st or st.get("message_id") != interaction.message.id:
         await interaction.response.send_message("Это сообщение устарело.", ephemeral=True)
         return False
     if st.get("closed"):
         await interaction.response.send_message("Объявление уже отправлено.", ephemeral=True)
         return False
-    if not can_edit(interaction.user, cfg):
-        await interaction.response.send_message("У вас нет прав вносить данные.", ephemeral=True)
+    if not has_access(interaction.user, cfg, action):
+        # Перерисовываем сообщение, чтобы выбор отказанного пользователя не «залип» на его экране
+        await interaction.response.edit_message(embed=build_embed(st), view=CollectView(st))
+        await interaction.followup.send(
+            f"🚫 У вас нет доступа к действию: **{ACTION_LABELS[action]}**.", ephemeral=True)
         return False
     return True
 
@@ -194,7 +273,12 @@ class FieldSelect(discord.ui.UserSelect):
     async def callback(self, interaction: discord.Interaction):
         cfg = bot.store.cfg(interaction.guild_id)
         st = cfg["state"]
-        if not await guard(interaction, cfg, st):
+        if not await check(interaction, cfg, st, f"fill_{self.field}"):
+            return
+        if st.get("locked"):
+            await interaction.response.edit_message(embed=build_embed(st), view=CollectView(st))
+            await interaction.followup.send("🔒 Списки зафиксированы. Сначала нажмите «Внести изменения».",
+                                            ephemeral=True)
             return
         st[self.field] = [u.id for u in self.values]
         bot.store.save()
@@ -216,7 +300,8 @@ class ToggleButton(discord.ui.Button):
     async def callback(self, interaction: discord.Interaction):
         cfg = bot.store.cfg(interaction.guild_id)
         st = cfg["state"]
-        if not await guard(interaction, cfg, st):
+        action = "unlock" if st and st.get("locked") else "lock"
+        if not await check(interaction, cfg, st, action):
             return
         st["locked"] = not st.get("locked")
         st["locked_by"] = interaction.user.id if st["locked"] else None
@@ -241,6 +326,7 @@ class AnnounceBot(discord.Client):
 
     async def setup_hook(self):
         self.tree.add_command(ann)
+        self.tree.add_command(post)
         await self.tree.sync()
         # возвращаем к жизни кнопки/меню после перезапуска
         for gid in list(self.store.data):
@@ -267,11 +353,18 @@ async def send_collect(guild: discord.Guild, cfg: dict, ann_dt: datetime):
         "locked": False, "locked_by": None, "closed": False,
         "message_id": None, "channel_id": ch.id,
     }
-    ping = " ".join(
-        [f"<@&{r}>" for r in cfg["editor_roles"]] + [f"<@{u}>" for u in cfg["editor_users"]]
-    )
+    content = None
+    if cfg["collect_ping"]:
+        roles, users = [], []
+        for f, _ in FIELDS:
+            acc = cfg["access"][f"fill_{f}"]
+            roles += [r for r in acc["roles"] if r not in roles]
+            users += [u for u in acc["users"] if u not in users]
+        ping = " ".join([f"<@&{r}>" for r in roles] + [f"<@{u}>" for u in users])
+        if ping:
+            content = f"{ping}\nНужно внести данные для объявления."
     msg = await ch.send(
-        content=f"{ping}\nНужно внести данные для объявления." if ping else None,
+        content=content,
         embed=build_embed(st),
         view=CollectView(st),
         allowed_mentions=discord.AllowedMentions(roles=True, users=True),
@@ -303,21 +396,10 @@ async def send_announcement(guild: discord.Guild, cfg: dict, key: Optional[str],
         cfg["last_announce"] = mark
         bot.store.save()
 
-    # Пинги сверху (только пользователи из списков), затем текст объявления
-    ids: list[int] = []
-    if st:
-        for field, _ in FIELDS:
-            for uid in st.get(field, []):
-                if uid not in ids:
-                    ids.append(uid)
-    ping = mentions(ids)
-    text = render_announcement(cfg, st)
-    if ping:
-        text = text[: 2000 - len(ping) - 1]
-        content = f"{ping}\n{text}"
-    else:
-        content = text
-    await ch.send(content, allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+    # Пинги сверху (обычным текстом), под ними — embed с объявлением
+    content, embed = build_announcement(cfg, st)
+    await ch.send(content, embed=embed,
+                  allowed_mentions=discord.AllowedMentions(users=True, roles=True))
 
     # закрываем сообщение сбора данных
     old = cfg["state"]
@@ -348,17 +430,17 @@ async def scheduler():
                 d = (now + timedelta(days=off)).date()
                 if d.weekday() != cfg["weekday"]:
                     continue
-                ann = ann_at(cfg, d)
-                col = ann - timedelta(minutes=cfg["lead"])
-                key = ann.isoformat()
+                ann_dt = ann_at(cfg, d)
+                col = ann_dt - timedelta(minutes=cfg["lead"])
+                key = ann_dt.isoformat()
                 st = cfg["state"]
                 collect_exists = bool(st and st.get("key") == key)
-                if (col <= now < ann and cfg["last_collect"] != key
+                if (col <= now < ann_dt and cfg["last_collect"] != key
                         and cfg["last_announce"] != key and not collect_exists):
                     cfg["last_collect"] = key
                     bot.store.save()
-                    await send_collect(guild, cfg, ann)
-                if ann <= now < ann + timedelta(minutes=15) and cfg["last_announce"] != key:
+                    await send_collect(guild, cfg, ann_dt)
+                if ann_dt <= now < ann_dt + timedelta(minutes=15) and cfg["last_announce"] != key:
                     cfg["last_announce"] = key
                     bot.store.save()
                     await send_announcement(guild, cfg, key)
@@ -371,7 +453,66 @@ async def _wait():
     await bot.wait_until_ready()
 
 
-# ───────────────────────────── команды ─────────────────────────────
+# ───────────────────────────── статус ─────────────────────────────
+def build_status(cfg: dict, guild_id: int) -> discord.Embed:
+    e = discord.Embed(title="⚙️ Настройки и статус", colour=discord.Colour.blurple())
+    try:
+        nxt = next_announce(cfg)
+        col = nxt - timedelta(minutes=cfg["lead"])
+        sched = (f"{DAYS[cfg['weekday']]}, {cfg['time']} ({cfg['tz']})\n"
+                 f"Сбор данных — за **{cfg['lead']}** мин.\n"
+                 f"Ближайший сбор: <t:{int(col.timestamp())}:F>\n"
+                 f"Ближайшее объявление: <t:{int(nxt.timestamp())}:F>")
+    except Exception:
+        sched = "—"
+    e.add_field(name="🗓 Расписание", value=sched, inline=False)
+
+    ach = f"<#{cfg['announce_channel']}>" if cfg["announce_channel"] else "не задан"
+    cch = f"<#{cfg['collect_channel']}>" if cfg["collect_channel"] else "не задан"
+    pch = f"<#{cfg['pay_channel']}>" if cfg["pay_channel"] else "не задан"
+    e.add_field(name="📍 Каналы",
+                value=f"Объявления: {ach}\nСбор данных: {cch}\nОплата штрафов: {pch}", inline=False)
+
+    for action, label in ACTIONS:
+        e.add_field(name=f"🔐 {label}", value=format_access(cfg["access"][action])[:1024], inline=False)
+
+    roles = " ".join(f"<@&{r}>" for r in cfg["ping_roles"]) or "нет"
+    e.add_field(
+        name="🎨 Оформление",
+        value=(f"Заголовок: {cfg['embed_title'] or '—'}\nЦвет: `{cfg['embed_colour']}`\n"
+               f"Подпись: {cfg['embed_footer'] or '—'}\n"
+               f"Картинка: {'есть' if cfg['embed_image'] else 'нет'}\n"
+               f"Роли, пингуемые над объявлением: {roles}")[:1024],
+        inline=False)
+    fb = "\n".join(f"{ANN_NAMES[k]}: {cfg['fallbacks'][k]}" for k, _ in FIELDS)
+    e.add_field(name="🧩 Если данные не внесены", value=fb[:1024], inline=False)
+    e.add_field(
+        name="🛠 Параметры",
+        value=(f"Использовать список без фиксации: **{'да' if cfg['use_unfixed'] else 'нет'}**\n"
+               f"Пинговать при создании сбора тех, кто вносит данные: **{'да' if cfg['collect_ping'] else 'нет'}**"),
+        inline=False)
+
+    st = cfg["state"]
+    if st:
+        link = f"https://discord.com/channels/{guild_id}/{st['channel_id']}/{st['message_id']}"
+        state_txt = (f"[Сообщение сбора]({link}) на <t:{st['announce_ts']}:F>\n"
+                     f"Статус: {'🔒 закрыт' if st.get('closed') else ('✅ зафиксирован' if st.get('locked') else '⏳ не зафиксирован')}\n"
+                     f"#1: {len(st['warn1'])} · #2: {len(st['warn2'])} · без повышения: {len(st['nopromo'])}")
+    else:
+        state_txt = "сбор ещё не создавался"
+    e.add_field(name="📋 Текущий сбор", value=state_txt, inline=False)
+
+    def when(key: str) -> str:
+        ts = key_to_ts(key)
+        return f"<t:{ts}:F>" if ts else "—"
+    e.add_field(name="📤 Уже отправлено",
+                value=f"Сбор для: {when(cfg['last_collect'])}\nОбъявление: {when(cfg['last_announce'])}",
+                inline=False)
+    e.set_footer(text="Администраторы сервера имеют доступ ко всем действиям.")
+    return e
+
+
+# ───────────────────────────── команды настройки (/ann) ─────────────────────────────
 ann = app_commands.Group(
     name="ann",
     description="Настройка бота объявлений",
@@ -398,43 +539,129 @@ async def cmd_schedule(i: discord.Interaction, day: Optional[app_commands.Choice
                        time: Optional[str] = None, lead: Optional[app_commands.Range[int, 5, 1440]] = None,
                        tz: Optional[str] = None):
     cfg = bot.store.cfg(i.guild_id)
+    await i.response.defer(ephemeral=True)
     try:
         if time:
-            parse_hhmm(time)
-            cfg["time"] = f"{int(time.split(':')[0]):02d}:{int(time.split(':')[1]):02d}"
+            h, m = parse_hhmm(time)
+            cfg["time"] = f"{h:02d}:{m:02d}"
         if tz:
             ZoneInfo(tz)
             cfg["tz"] = tz
     except (ValueError, ZoneInfoNotFoundError):
-        return await i.response.send_message("❌ Неверное время (нужно ЧЧ:ММ) или часовой пояс.", ephemeral=True)
+        return await i.followup.send("❌ Неверное время (нужно ЧЧ:ММ) или часовой пояс.", ephemeral=True)
     if day is not None:
         cfg["weekday"] = day.value
     if lead is not None:
         cfg["lead"] = lead
-    bot.store.save()
     nxt = next_announce(cfg)
-    await i.response.send_message(
+
+    # Если сбор уже создан и открыт — переносим его на новое время, чтобы данные не потерялись
+    note = ""
+    st = cfg["state"]
+    if st and not st.get("closed"):
+        st["key"], st["announce_ts"] = nxt.isoformat(), int(nxt.timestamp())
+        cfg["last_collect"] = st["key"]
+        try:
+            m = await i.guild.get_channel(st["channel_id"]).fetch_message(st["message_id"])
+            await m.edit(embed=build_embed(st), view=CollectView(st))
+        except (discord.HTTPException, AttributeError):
+            pass
+        note = "\nОткрытый сбор данных перенесён на новое время."
+    bot.store.save()
+    await i.followup.send(
         f"✅ {DAYS[cfg['weekday']]}, {cfg['time']} ({cfg['tz']}), сбор данных за {cfg['lead']} мин.\n"
-        f"Ближайшее объявление: <t:{int(nxt.timestamp())}:F>", ephemeral=True)
+        f"Ближайшее объявление: <t:{int(nxt.timestamp())}:F>{note}", ephemeral=True)
 
 
-class TemplateModal(discord.ui.Modal, title="Текст объявления"):
-    text = discord.ui.TextInput(label="Шаблон: {warn1} {warn2} {nopromo}",
-                                style=discord.TextStyle.paragraph, max_length=4000)
+def _hex_ok(v: str) -> bool:
+    v = v.lstrip("#")
+    try:
+        return len(v) == 6 and 0 <= int(v, 16) <= 0xFFFFFF
+    except ValueError:
+        return False
 
-    def __init__(self, current: str):
+
+class EmbedModal(discord.ui.Modal, title="Оформление объявления"):
+    e_title = discord.ui.TextInput(label="Заголовок", max_length=256, required=False)
+    intro = discord.ui.TextInput(label="Вступление", style=discord.TextStyle.paragraph,
+                                 max_length=2000, required=False)
+    colour = discord.ui.TextInput(label="Цвет полосы (HEX, например #E74C3C)", max_length=7, required=False)
+    footer = discord.ui.TextInput(label="Подпись внизу", max_length=200, required=False)
+    image = discord.ui.TextInput(label="Ссылка на картинку (необязательно)", max_length=400, required=False)
+
+    def __init__(self, cfg: dict):
         super().__init__()
-        self.text.default = current
+        self.e_title.default = cfg["embed_title"]
+        self.intro.default = cfg["embed_intro"]
+        self.colour.default = cfg["embed_colour"]
+        self.footer.default = cfg["embed_footer"]
+        self.image.default = cfg["embed_image"]
 
     async def on_submit(self, i: discord.Interaction):
-        bot.store.cfg(i.guild_id)["template"] = str(self.text)
+        colour, image = str(self.colour).strip(), str(self.image).strip()
+        if colour and not _hex_ok(colour):
+            return await i.response.send_message("❌ Цвет должен быть в формате #RRGGBB.", ephemeral=True)
+        if image and not image.startswith(("http://", "https://")):
+            return await i.response.send_message("❌ Ссылка на картинку должна начинаться с http(s)://", ephemeral=True)
+        cfg = bot.store.cfg(i.guild_id)
+        cfg["embed_title"] = str(self.e_title).strip()
+        cfg["embed_intro"] = str(self.intro).strip()
+        cfg["embed_colour"] = ("#" + colour.lstrip("#").upper()) if colour else "#E74C3C"
+        cfg["embed_footer"] = str(self.footer).strip()
+        cfg["embed_image"] = image or None
         bot.store.save()
-        await i.response.send_message("✅ Шаблон сохранён. Проверьте: `/ann preview`", ephemeral=True)
+        await i.response.send_message("✅ Оформление сохранено. Проверьте: `/ann preview`", ephemeral=True)
 
 
-@ann.command(name="template", description="Изменить текст объявления (плейсхолдеры {warn1} {warn2} {nopromo})")
-async def cmd_template(i: discord.Interaction):
-    await i.response.send_modal(TemplateModal(bot.store.cfg(i.guild_id)["template"]))
+class RulesModal(discord.ui.Modal, title="Тексты условий"):
+    warn1 = discord.ui.TextInput(label="Предупреждение #1", style=discord.TextStyle.paragraph,
+                                 max_length=400, required=False)
+    warn2 = discord.ui.TextInput(label="Предупреждение #2", style=discord.TextStyle.paragraph,
+                                 max_length=400, required=False)
+    nopromo = discord.ui.TextInput(label="Без повышения", style=discord.TextStyle.paragraph,
+                                   max_length=400, required=False)
+
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.warn1.default = cfg["rules"]["warn1"]
+        self.warn2.default = cfg["rules"]["warn2"]
+        self.nopromo.default = cfg["rules"]["nopromo"]
+
+    async def on_submit(self, i: discord.Interaction):
+        cfg = bot.store.cfg(i.guild_id)
+        cfg["rules"] = {"warn1": str(self.warn1).strip(), "warn2": str(self.warn2).strip(),
+                        "nopromo": str(self.nopromo).strip()}
+        bot.store.save()
+        await i.response.send_message("✅ Тексты сохранены. Проверьте: `/ann preview`", ephemeral=True)
+
+
+@ann.command(name="embed", description="Оформление: заголовок, вступление, цвет, подпись, картинка")
+async def cmd_embed(i: discord.Interaction):
+    await i.response.send_modal(EmbedModal(bot.store.cfg(i.guild_id)))
+
+
+@ann.command(name="rules", description="Тексты условий под каждым предупреждением")
+async def cmd_rules(i: discord.Interaction):
+    await i.response.send_modal(RulesModal(bot.store.cfg(i.guild_id)))
+
+
+@ann.command(name="pay_channel", description="Канал оплаты штрафов (пусто — убрать из объявления)")
+async def cmd_pay_channel(i: discord.Interaction, channel: Optional[discord.TextChannel] = None):
+    bot.store.cfg(i.guild_id)["pay_channel"] = channel.id if channel else None
+    bot.store.save()
+    await i.response.send_message(f"✅ {channel.mention if channel else 'Убрано из объявления'}", ephemeral=True)
+
+
+@ann.command(name="ping_role", description="Пинговать роль над объявлением (или перестать)")
+async def cmd_ping_role(i: discord.Interaction, role: discord.Role, enabled: bool = True):
+    lst = bot.store.cfg(i.guild_id)["ping_roles"]
+    if enabled and role.id not in lst:
+        lst.append(role.id)
+    if not enabled and role.id in lst:
+        lst.remove(role.id)
+    bot.store.save()
+    await i.response.send_message(f"✅ {role.mention}: {'пингуется' if enabled else 'не пингуется'}",
+                                  ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @ann.command(name="fallback", description="Что подставлять в поле, если данные не внесены")
@@ -445,26 +672,39 @@ async def cmd_fallback(i: discord.Interaction, field: app_commands.Choice[str], 
     await i.response.send_message(f"✅ «{field.name}» по умолчанию: {text}", ephemeral=True)
 
 
-@ann.command(name="editor_add", description="Дать право вносить данные (роль или пользователь)")
-async def cmd_editor_add(i: discord.Interaction, target: Union[discord.Member, discord.Role]):
-    cfg = bot.store.cfg(i.guild_id)
-    lst = cfg["editor_roles"] if isinstance(target, discord.Role) else cfg["editor_users"]
-    if target.id not in lst:
-        lst.append(target.id)
-    bot.store.save()
-    await i.response.send_message(f"✅ Добавлено: {target.mention}", ephemeral=True,
-                                  allowed_mentions=discord.AllowedMentions.none())
+# ── Доступ: по одной команде на каждое действие ──
+def _make_access_command(action: str, label: str):
+    @ann.command(name=f"access_{action}", description=f"Доступ: {label}"[:100])
+    @app_commands.describe(target="Пользователь или роль",
+                           enabled="Да — выдать доступ, нет — забрать")
+    async def _cmd(i: discord.Interaction, target: Union[discord.Member, discord.Role], enabled: bool = True):
+        cfg = bot.store.cfg(i.guild_id)
+        acc = cfg["access"][action]
+        lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
+        if enabled and target.id not in lst:
+            lst.append(target.id)
+        if not enabled and target.id in lst:
+            lst.remove(target.id)
+        bot.store.save()
+        await i.response.send_message(
+            f"✅ **{label}**\n{target.mention}: {'доступ выдан' if enabled else 'доступ убран'}\n"
+            f"Сейчас имеют доступ: {format_access(acc)}",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    return _cmd
 
 
-@ann.command(name="editor_remove", description="Забрать право вносить данные")
-async def cmd_editor_remove(i: discord.Interaction, target: Union[discord.Member, discord.Role]):
+for _a, _l in ACTIONS:
+    _make_access_command(_a, _l)
+
+
+@ann.command(name="access_clear", description="Очистить список доступа действия (останутся только администраторы)")
+@app_commands.choices(action=[app_commands.Choice(name=l[:100], value=a) for a, l in ACTIONS])
+async def cmd_access_clear(i: discord.Interaction, action: app_commands.Choice[str]):
     cfg = bot.store.cfg(i.guild_id)
-    lst = cfg["editor_roles"] if isinstance(target, discord.Role) else cfg["editor_users"]
-    if target.id in lst:
-        lst.remove(target.id)
+    cfg["access"][action.value] = {"users": [], "roles": []}
     bot.store.save()
-    await i.response.send_message(f"✅ Удалено: {target.mention}", ephemeral=True,
-                                  allowed_mentions=discord.AllowedMentions.none())
+    await i.response.send_message(f"✅ **{action.name}**: список очищен, доступ только у администраторов.",
+                                  ephemeral=True)
 
 
 @ann.command(name="use_unfixed", description="Использовать выбранное, даже если не нажали «Зафиксировать»")
@@ -474,39 +714,38 @@ async def cmd_use_unfixed(i: discord.Interaction, enabled: bool):
     await i.response.send_message(f"✅ {'Да' if enabled else 'Нет'}", ephemeral=True)
 
 
-@ann.command(name="status", description="Текущие настройки")
+@ann.command(name="collect_ping", description="Пинговать тех, кто вносит данные, при создании сбора")
+async def cmd_collect_ping(i: discord.Interaction, enabled: bool):
+    bot.store.cfg(i.guild_id)["collect_ping"] = enabled
+    bot.store.save()
+    await i.response.send_message(f"✅ {'Да' if enabled else 'Нет'}", ephemeral=True)
+
+
+@ann.command(name="status", description="Все настройки, права доступа и текущее состояние")
 async def cmd_status(i: discord.Interaction):
-    c = bot.store.cfg(i.guild_id)
-    try:
-        nxt = f"<t:{int(next_announce(c).timestamp())}:F>"
-    except Exception:
-        nxt = "—"
-    roles = " ".join(f"<@&{r}>" for r in c["editor_roles"]) or "—"
-    users = mentions(c["editor_users"]) or "—"
-    ach = f"<#{c['announce_channel']}>" if c["announce_channel"] else "—"
-    cch = f"<#{c['collect_channel']}>" if c["collect_channel"] else "—"
-    await i.response.send_message(
-        f"**Расписание:** {DAYS[c['weekday']]} {c['time']} ({c['tz']}), сбор за {c['lead']} мин.\n"
-        f"**Ближайшее:** {nxt}\n"
-        f"**Объявления:** {ach}\n"
-        f"**Сбор данных:** {cch}\n"
-        f"**Редакторы (роли):** {roles}\n**Редакторы (люди):** {users}\n"
-        f"**Использовать нефиксированное:** {'да' if c['use_unfixed'] else 'нет'}",
-        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await i.response.send_message(embed=build_status(bot.store.cfg(i.guild_id), i.guild_id), ephemeral=True)
 
 
 @ann.command(name="preview", description="Показать объявление с текущими данными (только вам)")
 async def cmd_preview(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
-    st = cfg["state"] if cfg["state"] else None
-    await i.response.send_message(render_announcement(cfg, st), ephemeral=True,
+    content, embed = build_announcement(cfg, cfg["state"] if cfg["state"] else None)
+    await i.response.send_message(content, embed=embed, ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
-@ann.command(name="send_collect_now", description="Создать сообщение сбора данных прямо сейчас")
+# ───────────────────────────── досрочная отправка (/post) ─────────────────────────────
+# Отдельная группа без ограничения «Управление сервером»: доступ определяется списками /ann access_*
+post = app_commands.Group(name="post", description="Досрочная отправка сбора и объявления", guild_only=True)
+
+
+@post.command(name="collect", description="Досрочно отправить сообщение сбора информации")
 @app_commands.describe(force="Создать заново, даже если сбор уже начат")
-async def cmd_send_collect_now(i: discord.Interaction, force: bool = False):
+async def cmd_post_collect(i: discord.Interaction, force: bool = False):
     cfg = bot.store.cfg(i.guild_id)
+    if not has_access(i.user, cfg, "send_collect"):
+        return await i.response.send_message(
+            f"🚫 У вас нет доступа к действию: **{ACTION_LABELS['send_collect']}**.", ephemeral=True)
     await i.response.defer(ephemeral=True)
     try:
         key = next_announce(cfg).isoformat()
@@ -523,9 +762,12 @@ async def cmd_send_collect_now(i: discord.Interaction, force: bool = False):
         await i.followup.send(f"❌ {e}", ephemeral=True)
 
 
-@ann.command(name="send_announce_now", description="Отправить объявление прямо сейчас")
-async def cmd_send_announce_now(i: discord.Interaction):
+@post.command(name="announce", description="Досрочно отправить объявление")
+async def cmd_post_announce(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
+    if not has_access(i.user, cfg, "send_announce"):
+        return await i.response.send_message(
+            f"🚫 У вас нет доступа к действию: **{ACTION_LABELS['send_announce']}**.", ephemeral=True)
     await i.response.defer(ephemeral=True)
     try:
         await send_announcement(i.guild, cfg, None, manual=True)
