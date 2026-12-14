@@ -4,20 +4,18 @@
 Схема работы:
   за N минут до объявления -> бот шлёт в канал сбора сообщение с тремя меню выбора
   пользователей + кнопка «Зафиксировать» (после нажатия -> «Внести изменения»);
-  в назначенное время -> бот отправляет объявление через вебхук, подставляя данные,
-  а затем обычным сообщением (вне вебхука) пингует всех упомянутых.
+  в назначенное время -> бот отправляет объявление одним сообщением от своего имени:
+  сверху пинги участников из списков, ниже текст объявления.
 """
 import copy
 import json
 import logging
 import os
-import re
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Optional, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import tasks
@@ -57,9 +55,6 @@ DEFAULTS = {
     "lead": 30,              # за сколько минут до объявления слать сбор данных
     "tz": "Europe/Moscow",
     "template": DEFAULT_TEMPLATE,
-    "webhook_url": None,
-    "webhook_name": "Объявления",
-    "webhook_avatar": None,
     "fallbacks": {k: "*список не предоставлен*" for k, _ in FIELDS},
     "editor_users": [],
     "editor_roles": [],
@@ -243,10 +238,8 @@ class AnnounceBot(discord.Client):
         super().__init__(intents=discord.Intents.default())
         self.tree = app_commands.CommandTree(self)
         self.store = Store(DATA_FILE)
-        self.session: Optional[aiohttp.ClientSession] = None
 
     async def setup_hook(self):
-        self.session = aiohttp.ClientSession()
         self.tree.add_command(ann)
         await self.tree.sync()
         # возвращаем к жизни кнопки/меню после перезапуска
@@ -255,11 +248,6 @@ class AnnounceBot(discord.Client):
             if st and st.get("message_id") and not st.get("closed"):
                 self.add_view(CollectView(st), message_id=st["message_id"])
         scheduler.start()
-
-    async def close(self):
-        if self.session:
-            await self.session.close()
-        await super().close()
 
     async def on_ready(self):
         log.info("Вошёл как %s", self.user)
@@ -290,51 +278,46 @@ async def send_collect(guild: discord.Guild, cfg: dict, ann_dt: datetime):
     )
     st["message_id"] = msg.id
     cfg["state"] = st
+    cfg["last_collect"] = st["key"]
     bot.store.save()
     return msg
 
 
-async def get_webhook(guild: discord.Guild, cfg: dict, recreate: bool = False) -> discord.Webhook:
+async def send_announcement(guild: discord.Guild, cfg: dict, key: Optional[str], manual: bool = False):
     ch = guild.get_channel(cfg["announce_channel"] or 0)
-    if not isinstance(ch, discord.TextChannel):
+    if not isinstance(ch, discord.abc.Messageable):
         raise RuntimeError("Канал объявлений не настроен")
-    if recreate or not cfg["webhook_url"]:
-        wh = await ch.create_webhook(name=cfg["webhook_name"])
-        cfg["webhook_url"] = wh.url
-        bot.store.save()
-    return discord.Webhook.from_url(cfg["webhook_url"], session=bot.session)
-
-
-async def send_announcement(guild: discord.Guild, cfg: dict, key: Optional[str]):
     st = usable_state(cfg, key)
-    text = render_announcement(cfg, st)
-    kwargs = dict(
-        content=text,
-        username=cfg["webhook_name"],
-        avatar_url=cfg["webhook_avatar"] or discord.utils.MISSING,
-        allowed_mentions=discord.AllowedMentions.none(),  # пинги идут отдельным сообщением
-        wait=True,
-    )
-    try:
-        msg = await (await get_webhook(guild, cfg)).send(**kwargs)
-    except discord.NotFound:  # вебхук удалили — пересоздаём
-        msg = await (await get_webhook(guild, cfg, recreate=True)).send(**kwargs)
 
-    # Отдельный пинг вне вебхука: все пользователи и роли, упомянутые в тексте
-    users = dict.fromkeys(re.findall(r"<@!?(\d+)>", text))
-    roles = dict.fromkeys(re.findall(r"<@&(\d+)>", text))
-    pings = [f"<@{u}>" for u in users] + [f"<@&{r}>" for r in roles]
-    if pings:
-        ch = guild.get_channel(cfg["announce_channel"])
-        link = f"https://discord.com/channels/{guild.id}/{ch.id}/{msg.id}"
-        header = f"🔔 Вы упомянуты в [объявлении]({link}):\n"
-        chunk = header
-        for p in pings:
-            if len(chunk) + len(p) + 1 > 1900:
-                await ch.send(chunk, allowed_mentions=discord.AllowedMentions(users=True, roles=True))
-                chunk = header
-            chunk += p + " "
-        await ch.send(chunk, allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+    # Защита от дублей: помечаем это объявление отправленным, чтобы планировщик его не повторил
+    mark = key
+    if manual:
+        old = cfg["state"]
+        if old and not old.get("closed"):
+            mark = old["key"]
+        else:
+            nxt = next_announce(cfg)
+            in_window = datetime.now(ZoneInfo(cfg["tz"])) >= nxt - timedelta(minutes=cfg["lead"])
+            mark = nxt.isoformat() if in_window else None
+    if mark:
+        cfg["last_announce"] = mark
+        bot.store.save()
+
+    # Пинги сверху (только пользователи из списков), затем текст объявления
+    ids: list[int] = []
+    if st:
+        for field, _ in FIELDS:
+            for uid in st.get(field, []):
+                if uid not in ids:
+                    ids.append(uid)
+    ping = mentions(ids)
+    text = render_announcement(cfg, st)
+    if ping:
+        text = text[: 2000 - len(ping) - 1]
+        content = f"{ping}\n{text}"
+    else:
+        content = text
+    await ch.send(content, allowed_mentions=discord.AllowedMentions(users=True, roles=True))
 
     # закрываем сообщение сбора данных
     old = cfg["state"]
@@ -368,7 +351,10 @@ async def scheduler():
                 ann = ann_at(cfg, d)
                 col = ann - timedelta(minutes=cfg["lead"])
                 key = ann.isoformat()
-                if col <= now < ann and cfg["last_collect"] != key:
+                st = cfg["state"]
+                collect_exists = bool(st and st.get("key") == key)
+                if (col <= now < ann and cfg["last_collect"] != key
+                        and cfg["last_announce"] != key and not collect_exists):
                     cfg["last_collect"] = key
                     bot.store.save()
                     await send_collect(guild, cfg, ann)
@@ -397,8 +383,6 @@ ann = app_commands.Group(
 @ann.command(name="channels", description="Каналы: куда слать объявление и где собирать данные")
 async def cmd_channels(i: discord.Interaction, announce: discord.TextChannel, collect: discord.TextChannel):
     cfg = bot.store.cfg(i.guild_id)
-    if cfg["announce_channel"] != announce.id:
-        cfg["webhook_url"] = None  # вебхук привязан к каналу
     cfg["announce_channel"], cfg["collect_channel"] = announce.id, collect.id
     bot.store.save()
     await i.response.send_message(
@@ -483,20 +467,6 @@ async def cmd_editor_remove(i: discord.Interaction, target: Union[discord.Member
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
-@ann.command(name="webhook", description="Имя и аватар вебхука (при смене пересоздаётся при отправке)")
-async def cmd_webhook(i: discord.Interaction, name: Optional[app_commands.Range[str, 1, 80]] = None,
-                      avatar_url: Optional[str] = None, recreate: bool = False):
-    cfg = bot.store.cfg(i.guild_id)
-    if name:
-        cfg["webhook_name"] = name
-    if avatar_url:
-        cfg["webhook_avatar"] = avatar_url
-    if recreate:
-        cfg["webhook_url"] = None
-    bot.store.save()
-    await i.response.send_message("✅ Сохранено.", ephemeral=True)
-
-
 @ann.command(name="use_unfixed", description="Использовать выбранное, даже если не нажали «Зафиксировать»")
 async def cmd_use_unfixed(i: discord.Interaction, enabled: bool):
     bot.store.cfg(i.guild_id)["use_unfixed"] = enabled
@@ -534,10 +504,19 @@ async def cmd_preview(i: discord.Interaction):
 
 
 @ann.command(name="send_collect_now", description="Создать сообщение сбора данных прямо сейчас")
-async def cmd_send_collect_now(i: discord.Interaction):
+@app_commands.describe(force="Создать заново, даже если сбор уже начат")
+async def cmd_send_collect_now(i: discord.Interaction, force: bool = False):
     cfg = bot.store.cfg(i.guild_id)
     await i.response.defer(ephemeral=True)
     try:
+        key = next_announce(cfg).isoformat()
+        st = cfg["state"]
+        if not force and cfg["last_announce"] == key:
+            return await i.followup.send("ℹ️ Объявление на эту дату уже отправлено.", ephemeral=True)
+        if not force and st and st.get("key") == key and not st.get("closed"):
+            link = f"https://discord.com/channels/{i.guild_id}/{st['channel_id']}/{st['message_id']}"
+            return await i.followup.send(
+                f"ℹ️ Сбор уже начат: {link}\nЧтобы создать заново: `force: True`.", ephemeral=True)
         msg = await send_collect(i.guild, cfg, next_announce(cfg))
         await i.followup.send(f"✅ {msg.jump_url}", ephemeral=True)
     except Exception as e:
@@ -549,7 +528,7 @@ async def cmd_send_announce_now(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     await i.response.defer(ephemeral=True)
     try:
-        await send_announcement(i.guild, cfg, None)
+        await send_announcement(i.guild, cfg, None, manual=True)
         await i.followup.send("✅ Отправлено.", ephemeral=True)
     except Exception as e:
         await i.followup.send(f"❌ {e}", ephemeral=True)
