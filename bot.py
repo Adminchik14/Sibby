@@ -16,7 +16,7 @@ import os
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Optional, Union
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, available_timezones
 
 import discord
 from discord import app_commands
@@ -28,10 +28,25 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "3.1"
+BOT_VERSION = "4.0"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
+
+# Часовые пояса для выбора из списка: (название, зона IANA). Ровно до 25 штук — лимит одного меню Discord.
+_TZ_RAW = [
+    ("Калининград", "Europe/Kaliningrad"), ("Москва", "Europe/Moscow"), ("Самара", "Europe/Samara"),
+    ("Екатеринбург", "Asia/Yekaterinburg"), ("Омск", "Asia/Omsk"), ("Новосибирск", "Asia/Novosibirsk"),
+    ("Красноярск", "Asia/Krasnoyarsk"), ("Иркутск", "Asia/Irkutsk"), ("Якутск", "Asia/Yakutsk"),
+    ("Владивосток", "Asia/Vladivostok"), ("Магадан", "Asia/Magadan"), ("Камчатка", "Asia/Kamchatka"),
+    ("Киев", "Europe/Kyiv"), ("Минск", "Europe/Minsk"), ("Кишинёв", "Europe/Chisinau"),
+    ("Тбилиси", "Asia/Tbilisi"), ("Ереван", "Asia/Yerevan"), ("Баку", "Asia/Baku"),
+    ("Алматы", "Asia/Almaty"), ("Ташкент", "Asia/Tashkent"), ("Берлин", "Europe/Berlin"),
+    ("Лондон", "Europe/London"), ("Стамбул", "Europe/Istanbul"), ("Дубай", "Asia/Dubai"),
+    ("UTC", "UTC"),
+]
+ALL_ZONES = sorted(available_timezones())
+TZ_POPULAR = [(label, z) for label, z in _TZ_RAW if z in ALL_ZONES][:25]
 
 # Поля сбора данных: (ключ, название)
 FIELDS = [
@@ -331,9 +346,8 @@ class AnnounceBot(discord.Client):
 
     async def setup_hook(self):
         self.tree.add_command(ann)
-        self.tree.add_command(post)
-        log.info("Версия бота: %s. Команды в коде: %s", BOT_VERSION,
-                 ", ".join(f"/{g.name} {' '.join(c.name for c in g.commands)}" for g in (ann, post)))
+        self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
+        log.info("Версия бота: %s. Команды /ann: %s", BOT_VERSION, ", ".join(c.name for c in ann.commands))
         if not SYNC_GUILDS:
             try:
                 synced = await self.tree.sync()
@@ -447,6 +461,96 @@ async def send_announcement(guild: discord.Guild, cfg: dict, key: Optional[str],
             await m.edit(embed=build_embed(old), view=CollectView(old))
         except discord.HTTPException:
             pass
+
+
+async def do_send_collect(guild: discord.Guild, cfg: dict, force: bool = False) -> str:
+    """Досрочный сбор. Возвращает текст ответа для пользователя."""
+    try:
+        key = next_announce(cfg).isoformat()
+        st = cfg["state"]
+        if not force and cfg["last_announce"] == key:
+            return "ℹ️ Объявление на эту дату уже отправлено."
+        if not force and st and st.get("key") == key and not st.get("closed"):
+            link = f"https://discord.com/channels/{guild.id}/{st['channel_id']}/{st['message_id']}"
+            return (f"ℹ️ Сбор уже начат: {link}\n"
+                    "Чтобы создать заново, используйте `/ann send_collect` с параметром `force: True`.")
+        msg = await send_collect(guild, cfg, next_announce(cfg))
+        return f"✅ Сбор создан: {msg.jump_url}"
+    except Exception as e:
+        return f"❌ {e}"
+
+
+async def do_send_announce(guild: discord.Guild, cfg: dict) -> str:
+    try:
+        await send_announcement(guild, cfg, None, manual=True)
+        return "✅ Объявление отправлено."
+    except Exception as e:
+        return f"❌ {e}"
+
+
+def deny_text(action: str) -> str:
+    return f"🚫 У вас нет доступа к действию: **{ACTION_LABELS[action]}**."
+
+
+class ConfirmAnnounceView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=60)
+
+    @discord.ui.button(label="Да, отправить сейчас", emoji="✅", style=discord.ButtonStyle.success)
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cfg = bot.store.cfg(interaction.guild_id)
+        if not has_access(interaction.user, cfg, "send_announce"):
+            return await interaction.response.edit_message(content=deny_text("send_announce"), view=None)
+        await interaction.response.edit_message(content="⏳ Отправляю…", view=None)
+        await interaction.edit_original_response(content=await do_send_announce(interaction.guild, cfg))
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено.", view=None)
+
+
+class PanelView(discord.ui.View):
+    """Постоянная панель с кнопками досрочной отправки. Доступ — по спискам /ann access_send_*."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Отправить сбор информации", emoji="📋",
+                       style=discord.ButtonStyle.primary, custom_id="panel:collect")
+    async def collect_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cfg = bot.store.cfg(interaction.guild_id)
+        if not has_access(interaction.user, cfg, "send_collect"):
+            return await interaction.response.send_message(deny_text("send_collect"), ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        await interaction.followup.send(await do_send_collect(interaction.guild, cfg), ephemeral=True)
+
+    @discord.ui.button(label="Отправить объявление", emoji="📣",
+                       style=discord.ButtonStyle.danger, custom_id="panel:announce")
+    async def announce_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cfg = bot.store.cfg(interaction.guild_id)
+        if not has_access(interaction.user, cfg, "send_announce"):
+            return await interaction.response.send_message(deny_text("send_announce"), ephemeral=True)
+        await interaction.response.send_message(
+            "Отправить объявление **прямо сейчас** с текущими данными?",
+            view=ConfirmAnnounceView(), ephemeral=True)
+
+
+async def apply_schedule_change(guild: discord.Guild, cfg: dict) -> str:
+    """После смены расписания/пояса переносит открытый сбор на новое время, чтобы данные не потерялись."""
+    nxt = next_announce(cfg)
+    note = ""
+    st = cfg["state"]
+    if st and not st.get("closed"):
+        st["key"], st["announce_ts"] = nxt.isoformat(), int(nxt.timestamp())
+        cfg["last_collect"] = st["key"]
+        try:
+            m = await guild.get_channel(st["channel_id"]).fetch_message(st["message_id"])
+            await m.edit(embed=build_embed(st), view=CollectView(st))
+        except (discord.HTTPException, AttributeError):
+            pass
+        note = "\nОткрытый сбор данных перенесён на новое время."
+    bot.store.save()
+    return f"Ближайшее объявление: <t:{int(nxt.timestamp())}:F>{note}"
 
 
 @tasks.loop(seconds=20)
@@ -566,46 +670,91 @@ async def cmd_channels(i: discord.Interaction, announce: discord.TextChannel, co
     )
 
 
-@ann.command(name="schedule", description="День, время, «за сколько минут» и часовой пояс")
+def tz_offset_label(zone: str) -> str:
+    off = datetime.now(ZoneInfo(zone)).utcoffset() or timedelta(0)
+    mins = int(off.total_seconds() // 60)
+    h, m = divmod(abs(mins), 60)
+    return f"UTC{'+' if mins >= 0 else '-'}{h}" + (f":{m:02d}" if m else "")
+
+
+async def tz_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    q = current.lower().strip()
+    out, seen = [], set()
+    for label, z in TZ_POPULAR:
+        if q in label.lower() or q in z.lower():
+            out.append(app_commands.Choice(name=f"{label} — {z} ({tz_offset_label(z)})", value=z))
+            seen.add(z)
+    for z in ALL_ZONES:
+        if z not in seen and q in z.lower():
+            out.append(app_commands.Choice(name=z, value=z))
+        if len(out) >= 25:
+            break
+    return out[:25]
+
+
+class TimezoneSelect(discord.ui.Select):
+    def __init__(self, current: str):
+        options = [
+            discord.SelectOption(label=f"{label} ({tz_offset_label(z)})", value=z, description=z,
+                                 default=(z == current))
+            for label, z in TZ_POPULAR
+        ]
+        super().__init__(placeholder="Выберите часовой пояс", options=options, min_values=1, max_values=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        cfg = bot.store.cfg(interaction.guild_id)
+        cfg["tz"] = self.values[0]
+        await interaction.response.defer()
+        info = await apply_schedule_change(interaction.guild, cfg)
+        await interaction.edit_original_response(
+            content=f"✅ Часовой пояс: **{cfg['tz']}** ({tz_offset_label(cfg['tz'])})\n{info}", view=None)
+
+
+class TimezoneView(discord.ui.View):
+    def __init__(self, current: str):
+        super().__init__(timeout=180)
+        self.add_item(TimezoneSelect(current))
+
+
+@ann.command(name="timezone", description="Выбрать часовой пояс из списка")
+async def cmd_timezone(i: discord.Interaction):
+    cfg = bot.store.cfg(i.guild_id)
+    await i.response.send_message(
+        f"Сейчас: **{cfg['tz']}** ({tz_offset_label(cfg['tz'])}).\nВыберите новый часовой пояс. "
+        "Если нужного нет в списке, используйте `/ann schedule` — там параметр `tz` ищет среди всех поясов.",
+        view=TimezoneView(cfg["tz"]), ephemeral=True)
+
+
+@ann.command(name="schedule", description="День недели, время и «за сколько минут» слать сбор данных")
 @app_commands.describe(day="День недели", time="Время объявления, ЧЧ:ММ", lead="За сколько минут слать сбор данных",
-                       tz="Часовой пояс, напр. Europe/Moscow")
+                       tz="Часовой пояс: начните вводить город или регион и выберите из списка")
 @app_commands.choices(day=[app_commands.Choice(name=n, value=n_) for n_, n in enumerate(DAYS)])
+@app_commands.autocomplete(tz=tz_autocomplete)
 async def cmd_schedule(i: discord.Interaction, day: Optional[app_commands.Choice[int]] = None,
                        time: Optional[str] = None, lead: Optional[app_commands.Range[int, 5, 1440]] = None,
                        tz: Optional[str] = None):
     cfg = bot.store.cfg(i.guild_id)
     await i.response.defer(ephemeral=True)
-    try:
-        if time:
+    if time:
+        try:
             h, m = parse_hhmm(time)
-            cfg["time"] = f"{h:02d}:{m:02d}"
-        if tz:
-            ZoneInfo(tz)
-            cfg["tz"] = tz
-    except (ValueError, ZoneInfoNotFoundError):
-        return await i.followup.send("❌ Неверное время (нужно ЧЧ:ММ) или часовой пояс.", ephemeral=True)
+        except ValueError:
+            return await i.followup.send("❌ Неверное время. Нужен формат ЧЧ:ММ, например 18:00.", ephemeral=True)
+        cfg["time"] = f"{h:02d}:{m:02d}"
+    if tz:
+        if tz not in ALL_ZONES:
+            return await i.followup.send(
+                "❌ Такого часового пояса нет. Выберите из подсказок или используйте `/ann timezone`.",
+                ephemeral=True)
+        cfg["tz"] = tz
     if day is not None:
         cfg["weekday"] = day.value
     if lead is not None:
         cfg["lead"] = lead
-    nxt = next_announce(cfg)
-
-    # Если сбор уже создан и открыт — переносим его на новое время, чтобы данные не потерялись
-    note = ""
-    st = cfg["state"]
-    if st and not st.get("closed"):
-        st["key"], st["announce_ts"] = nxt.isoformat(), int(nxt.timestamp())
-        cfg["last_collect"] = st["key"]
-        try:
-            m = await i.guild.get_channel(st["channel_id"]).fetch_message(st["message_id"])
-            await m.edit(embed=build_embed(st), view=CollectView(st))
-        except (discord.HTTPException, AttributeError):
-            pass
-        note = "\nОткрытый сбор данных перенесён на новое время."
-    bot.store.save()
+    info = await apply_schedule_change(i.guild, cfg)
     await i.followup.send(
-        f"✅ {DAYS[cfg['weekday']]}, {cfg['time']} ({cfg['tz']}), сбор данных за {cfg['lead']} мин.\n"
-        f"Ближайшее объявление: <t:{int(nxt.timestamp())}:F>{note}", ephemeral=True)
+        f"✅ {DAYS[cfg['weekday']]}, {cfg['time']} ({cfg['tz']}), сбор данных за {cfg['lead']} мин.\n{info}",
+        ephemeral=True)
 
 
 def _hex_ok(v: str) -> bool:
@@ -769,46 +918,77 @@ async def cmd_preview(i: discord.Interaction):
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
-# ───────────────────────────── досрочная отправка (/post) ─────────────────────────────
-# Отдельная группа без ограничения «Управление сервером»: доступ определяется списками /ann access_*
-post = app_commands.Group(name="post", description="Досрочная отправка сбора и объявления", guild_only=True)
-
-
-@post.command(name="collect", description="Досрочно отправить сообщение сбора информации")
+# ───────────────────────────── досрочная отправка, панель, диагностика ─────────────────────────────
+@ann.command(name="send_collect", description="Досрочно отправить сообщение сбора информации")
 @app_commands.describe(force="Создать заново, даже если сбор уже начат")
-async def cmd_post_collect(i: discord.Interaction, force: bool = False):
+async def cmd_send_collect(i: discord.Interaction, force: bool = False):
     cfg = bot.store.cfg(i.guild_id)
     if not has_access(i.user, cfg, "send_collect"):
-        return await i.response.send_message(
-            f"🚫 У вас нет доступа к действию: **{ACTION_LABELS['send_collect']}**.", ephemeral=True)
+        return await i.response.send_message(deny_text("send_collect"), ephemeral=True)
     await i.response.defer(ephemeral=True)
-    try:
-        key = next_announce(cfg).isoformat()
-        st = cfg["state"]
-        if not force and cfg["last_announce"] == key:
-            return await i.followup.send("ℹ️ Объявление на эту дату уже отправлено.", ephemeral=True)
-        if not force and st and st.get("key") == key and not st.get("closed"):
-            link = f"https://discord.com/channels/{i.guild_id}/{st['channel_id']}/{st['message_id']}"
-            return await i.followup.send(
-                f"ℹ️ Сбор уже начат: {link}\nЧтобы создать заново: `force: True`.", ephemeral=True)
-        msg = await send_collect(i.guild, cfg, next_announce(cfg))
-        await i.followup.send(f"✅ {msg.jump_url}", ephemeral=True)
-    except Exception as e:
-        await i.followup.send(f"❌ {e}", ephemeral=True)
+    await i.followup.send(await do_send_collect(i.guild, cfg, force), ephemeral=True)
 
 
-@post.command(name="announce", description="Досрочно отправить объявление")
-async def cmd_post_announce(i: discord.Interaction):
+@ann.command(name="send_announce", description="Досрочно отправить объявление")
+async def cmd_send_announce(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not has_access(i.user, cfg, "send_announce"):
-        return await i.response.send_message(
-            f"🚫 У вас нет доступа к действию: **{ACTION_LABELS['send_announce']}**.", ephemeral=True)
+        return await i.response.send_message(deny_text("send_announce"), ephemeral=True)
     await i.response.defer(ephemeral=True)
+    await i.followup.send(await do_send_announce(i.guild, cfg), ephemeral=True)
+
+
+@ann.command(name="panel", description="Опубликовать панель с кнопками досрочной отправки")
+@app_commands.describe(channel="Канал для панели (по умолчанию — текущий)")
+async def cmd_panel(i: discord.Interaction, channel: Optional[discord.TextChannel] = None):
+    ch = channel or i.channel
+    e = discord.Embed(
+        title="🎛 Панель досрочной отправки",
+        description=("📋 **Отправить сбор информации** — создаёт сообщение для внесения списков.\n"
+                     "📣 **Отправить объявление** — публикует объявление прямо сейчас (с подтверждением).\n\n"
+                     "Кнопки работают только у тех, кому выдан доступ."),
+        colour=discord.Colour.blurple())
     try:
-        await send_announcement(i.guild, cfg, None, manual=True)
-        await i.followup.send("✅ Отправлено.", ephemeral=True)
-    except Exception as e:
-        await i.followup.send(f"❌ {e}", ephemeral=True)
+        await ch.send(embed=e, view=PanelView())
+    except discord.HTTPException as ex:
+        return await i.response.send_message(f"❌ Не удалось отправить панель: {ex}", ephemeral=True)
+    await i.response.send_message(f"✅ Панель опубликована в {ch.mention}", ephemeral=True)
+
+
+@ann.command(name="resync", description="Диагностика: обновить команды бота на этом сервере и показать, что зарегистрировано")
+@app_commands.describe(clear_global="Удалить глобальные копии команд (нужно, если команды показываются дважды)")
+async def cmd_resync(i: discord.Interaction, clear_global: bool = False):
+    await i.response.defer(ephemeral=True)
+
+    def describe(cmds) -> str:
+        parts = []
+        for c in cmds:
+            subs = [o.name for o in getattr(c, "options", []) if isinstance(o, app_commands.AppCommandGroup)]
+            parts.append(f"/{c.name}" + (f" ({len(subs)}: {', '.join(subs)})" if subs else ""))
+        return "\n".join(parts) or "—"
+
+    lines = [f"Версия бота: **{BOT_VERSION}**"]
+    try:
+        bot.tree.copy_global_to(guild=i.guild)
+        synced = await bot.tree.sync(guild=i.guild)
+        lines.append(f"✅ Команды на этом сервере обновлены:\n{describe(synced)}")
+    except discord.HTTPException as e:
+        lines.append(f"❌ Не удалось обновить команды на сервере: {e}\n"
+                     "Скорее всего, бот приглашён без scope `applications.commands`. Пригласите его заново (раздел 3 README).")
+    try:
+        glob = await bot.tree.fetch_commands()
+        lines.append(f"Глобальные команды: {', '.join('/' + c.name for c in glob) or 'нет'}")
+    except discord.HTTPException as e:
+        lines.append(f"Не удалось получить глобальные команды: {e}")
+    if clear_global:
+        try:
+            await bot.http.bulk_upsert_global_commands(bot.application_id, [])
+            lines.append("🧹 Глобальные команды удалены. На других серверах команды пропадут до их `/ann resync`.")
+        except discord.HTTPException as e:
+            lines.append(f"❌ Не удалось удалить глобальные команды: {e}")
+    else:
+        lines.append("Если команды теперь показываются дважды, выполните `/ann resync clear_global:True`.")
+    await i.followup.send("\n\n".join(lines)[:2000], ephemeral=True)
 
 
 if __name__ == "__main__":
