@@ -1,0 +1,2 @@
+# SiberBot
+SiberBot Settings
