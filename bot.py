@@ -30,7 +30,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "6.1"
+BOT_VERSION = "6.0"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -45,7 +45,7 @@ PRESENCE_DEFAULT = {
 }
 PRESENCE_TYPES = {
     "playing": "Играет в…", "watching": "Смотрит…", "listening": "Слушает…",
-    "competing": "Соревнуется в…", "streaming": "Стримит…",
+    "competing": "Соревнуется в…", "streaming": "Стримит…", "custom": "Свой статус",
 }
 PRESENCE_STATUSES = {"online": "В сети", "idle": "Неактивен", "dnd": "Не беспокоить", "invisible": "Невидимка"}
 
@@ -187,14 +187,8 @@ def frozen(cfg: dict) -> bool:
 
 
 def freeze_hint(cfg: dict) -> str:
-    return ("\n🔒 Сейчас включён режим заморозки: обычные администраторы также ограничены. "
-            "Исключения — создатель бота, владелец сервера с включённым иммунитетом и участники "
-            "с необходимым отдельно выданным доступом.") if frozen(cfg) else ""
-
-
-def can_edit_ann_settings(member: discord.Member, cfg: dict) -> bool:
-    """Повторная проверка отложенных UI-действий /ann: при заморозке обычные администраторы ограничены."""
-    return privileged(member, cfg) or (not frozen(cfg) and is_manager(member))
+    return ("\n🔒 Сейчас включён режим заморозки: изменения доступны только тем, кому доступ выдан отдельно "
+            "(администраторы не исключение).") if frozen(cfg) else ""
 
 
 def has_access(member: discord.Member, cfg: dict, action: str) -> bool:
@@ -778,10 +772,8 @@ class AnnGroup(app_commands.Group):
             return True
         if frozen(cfg):
             ok = is_freeze_controller(user, cfg) or (is_manager(user) and name in FREEZE_OPEN_ANN)
-            owners = "владельцу сервера (если иммунитет включён)" if cfg["owner_immunity"] else ""
-            text = ("🔒 Включён режим заморозки: настройки бота доступны создателю бота, "
-                    f"{owners + ' и ' if owners else ''}контролёрам из `/freeze control`. "
-                    "Для отдельных действий также учитываются выданные списки доступа.")
+            text = ("🔒 Включён режим заморозки: настройки бота доступны только создателю бота, владельцу сервера "
+                    "и тем, кого добавили командой `/freeze control`.")
         else:
             ok = is_manager(user)
             text = "🚫 Команды настройки доступны только участникам с правом «Управление сервером»."
@@ -840,9 +832,6 @@ class TimezoneSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         cfg = bot.store.cfg(interaction.guild_id)
-        if not can_edit_ann_settings(interaction.user, cfg):
-            return await interaction.response.send_message(
-                "🚫 Изменять настройки расписания сейчас нельзя." + freeze_hint(cfg), ephemeral=True)
         cfg["tz"] = self.values[0]
         await interaction.response.defer()
         info = await apply_schedule_change(interaction.guild, cfg)
@@ -922,15 +911,12 @@ class EmbedModal(discord.ui.Modal, title="Оформление объявлен�
         self.image.default = cfg["embed_image"]
 
     async def on_submit(self, i: discord.Interaction):
-        cfg = bot.store.cfg(i.guild_id)
-        if not can_edit_ann_settings(i.user, cfg):
-            return await i.response.send_message(
-                "🚫 Изменять оформление объявления сейчас нельзя." + freeze_hint(cfg), ephemeral=True)
         colour, image = str(self.colour).strip(), str(self.image).strip()
         if colour and not _hex_ok(colour):
             return await i.response.send_message("❌ Цвет должен быть в формате #RRGGBB.", ephemeral=True)
         if image and not image.startswith(("http://", "https://")):
             return await i.response.send_message("❌ Ссылка на картинку должна начинаться с http(s)://", ephemeral=True)
+        cfg = bot.store.cfg(i.guild_id)
         cfg["embed_title"] = str(self.e_title).strip()
         cfg["embed_intro"] = str(self.intro).strip()
         cfg["embed_colour"] = ("#" + colour.lstrip("#").upper()) if colour else "#E74C3C"
@@ -956,9 +942,6 @@ class RulesModal(discord.ui.Modal, title="Тексты условий"):
 
     async def on_submit(self, i: discord.Interaction):
         cfg = bot.store.cfg(i.guild_id)
-        if not can_edit_ann_settings(i.user, cfg):
-            return await i.response.send_message(
-                "🚫 Изменять тексты условий сейчас нельзя." + freeze_hint(cfg), ephemeral=True)
         cfg["rules"] = {"warn1": str(self.warn1).strip(), "warn2": str(self.warn2).strip(),
                         "nopromo": str(self.nopromo).strip()}
         bot.store.save()
@@ -1394,10 +1377,6 @@ class ConfirmView(discord.ui.View):
     async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.user_id:
             return await interaction.response.send_message("Это подтверждение не для вас.", ephemeral=True)
-        cfg = bot.store.cfg(interaction.guild_id)
-        if not can_manage_rosters(interaction.user, cfg):
-            return await interaction.response.edit_message(
-                content=("🚫 Право на управление списками больше недоступно." + freeze_hint(cfg)), view=None)
         await interaction.response.edit_message(content="⏳ Выполняю…", view=None)
         await interaction.edit_original_response(content=await self.action())
 
@@ -1524,9 +1503,6 @@ class RosterStyleModal(discord.ui.Modal, title="Оформление списк�
 
     async def on_submit(self, i: discord.Interaction):
         cfg = bot.store.cfg(i.guild_id)
-        if not can_manage_rosters(i.user, cfg):
-            return await i.response.send_message(
-                "🚫 Сейчас у вас нет доступа к оформлению списков." + freeze_hint(cfg), ephemeral=True)
         r = cfg["rosters"].get(self.key)
         if not r:
             return await i.response.send_message("❌ Список уже удалён.", ephemeral=True)
@@ -1778,9 +1754,9 @@ async def cmd_r_unpublish(i: discord.Interaction, roster: str):
 
 
 # ───────────────────────────── режим заморозки (/freeze) ─────────────────────────────
-# При заморозке обычные участники и администраторы ограничены. Исключения:
-# создатель бота, владелец сервера при включённом иммунитете и явно выданные списки доступа.
-# Включить заморозку может администратор; выключить — создатель, иммунный владелец или контролёр.
+# При заморозке НИКТО (включая администраторов и владельца) не может вносить изменения,
+# кроме тех, кому доступ выдан отдельно: /ann access_*, /roster access, /roster manage_access.
+# Включить заморозку может любой администратор, выключить — только владелец сервера и «контролёры».
 fz = app_commands.Group(name="freeze", description="Режим заморозки: запрет изменений для всех, кроме исключений",
                         guild_only=True)
 
@@ -1803,20 +1779,19 @@ async def cmd_fz_on(i: discord.Interaction, reason: Optional[app_commands.Range[
     cfg["freeze"].update(enabled=True, by=i.user.id, since=int(datetime.now().timestamp()),
                          reason=(reason or "").strip())
     bot.store.save()
-    note = "" if controller else ("\n⚠️ Вы не являетесь контролёром `/freeze control`, поэтому выключить "
-                                  "заморозку самостоятельно не сможете.")
+    note = "" if controller else ("\n⚠️ Вы не владелец сервера и не в списке `/freeze control`, поэтому выключить "
+                                  "заморозку сами не сможете.")
     await i.response.send_message(
         "🔒 **Заморозка включена.** Теперь изменения доступны только тем, кому доступ выдан отдельно. "
         "Плановые сбор и объявление по расписанию продолжают работать." + note, ephemeral=True)
 
 
-@fz.command(name="off", description="Выключить заморозку (создатель, иммунный владелец и контролёры)")
+@fz.command(name="off", description="Выключить заморозку (владелец сервера и «контролёры»)")
 async def cmd_fz_off(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not is_freeze_controller(i.user, cfg):
         return await i.response.send_message(
-            "🚫 Выключить заморозку могут создатель бота, владелец сервера с включённым иммунитетом "
-            "и те, кого добавили командой `/freeze control`.",
+            "🚫 Выключить заморозку могут только создатель бота, владелец сервера и те, кого добавили командой `/freeze control`.",
             ephemeral=True)
     if not frozen(cfg):
         return await i.response.send_message("ℹ️ Заморозка не включена.", ephemeral=True)
@@ -1832,8 +1807,7 @@ async def cmd_fz_control(i: discord.Interaction, target: Union[discord.Member, d
     allowed = is_freeze_controller(i.user, cfg) or (not frozen(cfg) and i.user.guild_permissions.administrator)
     if not allowed:
         return await i.response.send_message(
-            "🚫 Менять этот список могут создатель бота, владелец сервера с включённым иммунитетом, "
-            "контролёры, а вне заморозки — ещё и администраторы.",
+            "🚫 Менять этот список могут создатель бота, владелец сервера, «контролёры», а вне заморозки — ещё и администраторы.",
             ephemeral=True)
     acc = cfg["freeze"]["control"]
     lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
@@ -1850,7 +1824,7 @@ async def cmd_fz_control(i: discord.Interaction, target: Union[discord.Member, d
 @fz.command(name="status", description="Состояние заморозки и все выданные исключения")
 async def cmd_fz_status(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
-    if not (privileged(i.user, cfg) or is_manager(i.user) or is_freeze_controller(i.user, cfg)):
+    if not (is_manager(i.user) or is_freeze_controller(i.user, cfg)):
         return await i.response.send_message("🚫 Нужны права «Управление сервером» или доступ «контролёра».",
                                              ephemeral=True)
     fr = cfg["freeze"]
@@ -1875,10 +1849,9 @@ async def cmd_fz_status(i: discord.Interaction):
     await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
-# ───────────────────────────── статус бота (Discord Activity / Presence) ─────────────────────────────
-# Для bot-аккаунтов Discord поддерживает тип активности, имя/текст и URL для стрима.
-# Полноценные RPC Rich Presence с картинками, кнопками, party и join-секретами требуют клиентского SDK/RPC,
-# и не могут быть включены через обычный Discord bot token.
+# ───────────────────────────── статус бота (Rich Presence) ─────────────────────────────
+# Боты могут показывать только тип активности, текст и (для стрима) ссылку. Кнопки, картинки, таймер и т. п.
+# доступны только пользовательскому Rich Presence, для ботов Discord их не поддерживает.
 _presence_state = {"idx": 0, "t": 0.0, "applied": None}
 
 
@@ -1886,18 +1859,6 @@ def get_presence() -> dict:
     p = bot.store.glob.setdefault("presence", copy.deepcopy(PRESENCE_DEFAULT))
     for k, v in PRESENCE_DEFAULT.items():
         p.setdefault(k, copy.deepcopy(v))
-    # Старый вариант «custom» не поддерживается бот-аккаунтами — безопасно переводим на watching.
-    if p.get("type") not in PRESENCE_TYPES:
-        p["type"] = "watching"
-    if p.get("status") not in PRESENCE_STATUSES:
-        p["status"] = PRESENCE_DEFAULT["status"]
-    if not isinstance(p.get("texts"), list):
-        p["texts"] = copy.deepcopy(PRESENCE_DEFAULT["texts"])
-    p["texts"] = [str(x)[:128] for x in p["texts"][:10] if str(x).strip()]
-    try:
-        p["interval"] = max(30, min(3600, int(p.get("interval", 60))))
-    except (TypeError, ValueError):
-        p["interval"] = PRESENCE_DEFAULT["interval"]
     return p
 
 
@@ -1934,7 +1895,7 @@ async def apply_presence(force: bool = False):
     p = get_presence()
     texts = p["texts"]
     now = time.monotonic()
-    if force or _presence_state["t"] == 0.0:
+    if force:
         _presence_state["idx"], _presence_state["t"] = 0, now
     elif now - _presence_state["t"] >= p["interval"]:
         _presence_state["idx"] += 1
@@ -1945,15 +1906,17 @@ async def apply_presence(force: bool = False):
     else:
         text = render_presence_text(texts[_presence_state["idx"] % len(texts)])
         t = p["type"]
-        if t == "streaming":
+        if t == "custom":
+            activity = discord.CustomActivity(name=text)
+        elif t == "streaming" and p["url"]:
             activity = discord.Streaming(name=text, url=p["url"])
         else:
-            activity = discord.Activity(type=getattr(discord.ActivityType, t), name=text)
+            activity = discord.Activity(type=getattr(discord.ActivityType, "playing" if t == "streaming" else t), name=text)
         key = (p["status"], t, text)
     if key == _presence_state["applied"] and not force:
         return
-    await bot.change_presence(status=status, activity=activity)
     _presence_state["applied"] = key
+    await bot.change_presence(status=status, activity=activity)
 
 
 @tasks.loop(seconds=30)
@@ -2010,7 +1973,7 @@ async def cmd_c_immunity(i: discord.Interaction, enabled: bool, server_id: Optio
 PRES_STATUS_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in PRESENCE_STATUSES.items()]
 
 
-@cg.command(name="presence_set", description="Задать активность бота: тип, текст и статус")
+@cg.command(name="presence_set", description="Задать статус бота (Rich Presence): тип активности и текст")
 @app_commands.describe(type="Тип активности", text="Текст. Можно {next}, {servers}, {version}",
                        status="Статус (в сети, неактивен…)", url="Ссылка Twitch/YouTube — только для типа «Стримит»")
 @app_commands.choices(type=[app_commands.Choice(name=n, value=k) for k, n in PRESENCE_TYPES.items()],
