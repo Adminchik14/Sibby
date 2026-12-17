@@ -34,7 +34,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "9.0"
+BOT_VERSION = "9.1"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -2690,14 +2690,39 @@ NOTIFY = {
 }
 
 
-async def notify(guild: discord.Guild, cfg: dict, f: dict, event: str):
-    """Личное сообщение владельцу штрафа. Тихо игнорируется, если выключено, закрыты ЛС или участник ушёл."""
+async def resolve_member(guild: discord.Guild, uid: int) -> Optional[discord.Member]:
+    """Участник из кэша, а если его там нет — запросом к Discord. У бота нет интента «Участники сервера»,
+    поэтому кэш обычно пуст, и без запроса личные сообщения не отправлялись бы никому."""
+    m = guild.get_member(uid)
+    if m is not None:
+        return m
+    try:
+        return await guild.fetch_member(uid)
+    except discord.HTTPException:
+        return None
+
+
+NOTIFY_RESULT = {
+    "sent": "📨 Личное уведомление участнику отправлено.",
+    "off_server": "ℹ️ Личные уведомления отключены на сервере (`/fines settings notify_dm`).",
+    "off_user": "ℹ️ Участник отключил личные уведомления (`/fines notify`).",
+    "closed": "⚠️ Личное уведомление не доставлено: у участника закрыты личные сообщения от участников сервера.",
+    "left": "⚠️ Личное уведомление не отправлено: участника нет на сервере.",
+    "error": "⚠️ Личное уведомление не отправлено: ошибка Discord (подробности в логе бота).",
+}
+
+
+async def notify(guild: discord.Guild, cfg: dict, f: dict, event: str) -> str:
+    """Личное сообщение владельцу штрафа. Возвращает код результата (ключ NOTIFY_RESULT), ничего не ломает."""
     fi = cfg["fines"]
-    if not fi["notify_dm"] or f["user"] in fi["dm_off"]:
-        return
-    member = guild.get_member(f["user"])
+    if not fi["notify_dm"]:
+        return "off_server"
+    if f["user"] in fi["dm_off"]:
+        return "off_user"
+    member = await resolve_member(guild, f["user"])
     if member is None or member.bot:
-        return
+        log.warning("Уведомление по штрафу #%s не отправлено: участник %s не найден на сервере", f["id"], f["user"])
+        return "left"
     title, text, colour = NOTIFY[event]
     lines = [f"**Штраф #{f['id']}** · {money(cfg, f['amount'])}", f["reason"]]
     if f.get("note") and event not in ("approve", "issued"):
@@ -2711,8 +2736,13 @@ async def notify(guild: discord.Guild, cfg: dict, f: dict, event: str):
     e.set_footer(text=f"Сервер: {guild.name} · отключить уведомления: /fines notify")
     try:
         await member.send(embed=e)
+        return "sent"
+    except discord.Forbidden:
+        log.info("Уведомление по штрафу #%s не доставлено: у участника %s закрыты личные сообщения", f["id"], f["user"])
+        return "closed"
     except discord.HTTPException:
-        pass
+        log.exception("Не удалось отправить уведомление по штрафу #%s участнику %s", f["id"], f["user"])
+        return "error"
 
 
 # ── карточки заявок в общем канале
@@ -2871,7 +2901,7 @@ def build_profile(guild: discord.Guild, cfg: dict, target_id: int, viewer: disco
     chunk = fines[page * FINES_PER_PAGE:(page + 1) * FINES_PER_PAGE]
     is_self = viewer.id == target_id
     member = guild.get_member(target_id)
-    e = discord.Embed(title=f"💸 Штрафы: {member.display_name if member else target_id}",
+    e = discord.Embed(title=f"💸 Штрафы: {member.display_name}" if member else "💸 Штрафы участника",
                       colour=discord.Colour.red() if any(x["status"] == "active" for x in fines) else discord.Colour.blurple())
     if member:
         e.set_thumbnail(url=member.display_avatar.url)
@@ -3312,13 +3342,13 @@ async def cmd_f_issue(i: discord.Interaction, user: discord.Member, amount: app_
     await audit(i.guild, cfg, i.user.id, "fines",
                 f"Выписан штраф #{fid} на {user.mention}: {money(cfg, amount)} — {reason.strip()}",
                 override_fines(i.user, cfg, None, "issue"))
-    await notify(i.guild, cfg, f, "issued")
+    dm = await notify(i.guild, cfg, f, "issued")
     eff = days if days is not None else fi["due_days"]
     await i.response.send_message(
         f"✅ Штраф **#{fid}** на {user.mention}: **{money(cfg, amount)}** — {reason.strip()}\n"
         f"Статус: {' '.join(FINE_STATUSES['pending'])}. Он появился в профиле участника и ждёт одобрения "
         f"уполномоченных ({cmd_mention('fines queue')}).\n"
-        + (f"Срок оплаты: {eff} дн. после одобрения." if eff else "Срок оплаты не задан."),
+        + (f"Срок оплаты: {eff} дн. после одобрения." if eff else "Срок оплаты не задан.") + f"\n{NOTIFY_RESULT[dm]}",
         ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -3493,7 +3523,7 @@ async def cmd_f_stats(i: discord.Interaction, period: Optional[app_commands.Choi
 
 
 @fn.command(name="notify", description="Включить или выключить личные уведомления о ваших штрафах")
-@app_commands.describe(enabled="Да — присылать уведомления в личные сообщения, нет — не присылать")
+@app_commands.describe(enabled="Да — присылать уведомления в личные сообщения (отправим проверочное), нет — не присылать")
 async def cmd_f_notify(i: discord.Interaction, enabled: bool):
     cfg = bot.store.cfg(i.guild_id)
     off = cfg["fines"]["dm_off"]
@@ -3503,9 +3533,21 @@ async def cmd_f_notify(i: discord.Interaction, enabled: bool):
         off.append(i.user.id)
     bot.store.save()
     note = "" if cfg["fines"]["notify_dm"] else "\n⚠️ Уведомления сейчас выключены на всём сервере (`/fines settings`)."
-    await i.response.send_message(
-        f"✅ Личные уведомления о штрафах {'включены' if enabled else 'выключены'}. Если ЛС закрыты, "
-        f"уведомления не приходят.{note}", ephemeral=True)
+    if not enabled:
+        return await i.response.send_message("✅ Личные уведомления о штрафах выключены." + note, ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    try:   # проверочное сообщение: сразу видно, доходят ли личные сообщения
+        await i.user.send(embed=discord.Embed(
+            title="✅ Уведомления о штрафах включены",
+            description=f"Сюда будут приходить сообщения о ваших штрафах на сервере **{i.guild.name}**.",
+            colour=discord.Colour.green()))
+        result = "Проверочное сообщение отправлено вам в личные сообщения."
+    except discord.Forbidden:
+        result = ("⚠️ Но личные сообщения вам не доставляются. Откройте настройки конфиденциальности сервера и "
+                  "включите «Личные сообщения» от участников сервера, иначе уведомления приходить не будут.")
+    except discord.HTTPException:
+        result = "⚠️ Не удалось отправить проверочное сообщение (ошибка Discord)."
+    await i.followup.send(f"✅ Личные уведомления о штрафах включены. {result}{note}", ephemeral=True)
 
 
 @fn.command(name="channel", description="Единый канал для заявок: оплаты и обжалования штрафов")
