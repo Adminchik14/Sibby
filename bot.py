@@ -36,7 +36,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "11.0"
+BOT_VERSION = "12.0"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -54,6 +54,7 @@ PRESENCE_VARS_DOC = {
     "records": "число записей во всех списках составов",
     "frozen": "на скольких серверах включена заморозка",
     "couples": "число пар в браке на всех серверах (/family marry)",
+    "gifts": "сколько подарков подарено участниками (/family gift)",
     "fines_open": "число открытых штрафов (в работе) на всех серверах",
     "fines_review": "сколько штрафов, оплат и обжалований ждут решения",
     "fines_overdue": "число просроченных штрафов",
@@ -153,6 +154,10 @@ DEFAULTS = {
         "parents": {},            # id ребёнка -> [id родителей] (до двух)
         "proposals": {},          # номер -> ожидающее предложение (брак, усыновление, дружба)
         "next_pid": 1,
+        "gifts": {},              # id -> {"got": {подарок: число}, "recent": [последние подарки], "sent": число}
+        "gift_day": {},           # id -> {"day": дата, "n": сколько подарков отправлено за день}
+        "gift_limit": 3,          # подарков в сутки на одного дарителя (0 — подарки выключены)
+        "gifts_total": 0,
     },
     "cleanup": {             # автоочистка хранилища (/cleanup ...)
         "journal": {"every_days": 0, "keep_days": 30, "next": None, "last": None, "last_removed": 0},
@@ -953,7 +958,7 @@ def build_status(cfg: dict, guild_id: int) -> discord.Embed:
                 value=(f"{'включены' if fa['enabled'] else 'выключены'}"
                        + (f", только в <#{fa['channel']}>" if fa["channel"] else ", в любом канале")
                        + f" · пар: {len(fa['spouse']) // 2} · лучших друзей: {len(fa['bestie']) // 2} · "
-                       f"усыновлений: {sum(len(v) for v in fa['parents'].values())}"), inline=False)
+                       f"усыновлений: {sum(len(v) for v in fa['parents'].values())} · подарков: {fa['gifts_total']}"), inline=False)
 
     cu = cfg["cleanup"]
     def _auto(t):
@@ -2237,7 +2242,7 @@ def fmt_delta(secs: int) -> str:
 def presence_vars() -> dict:
     guilds = list(bot.guilds)
     lists = records = frozen_n = 0
-    fo = fr_ = fod = couples = 0
+    fo = fr_ = fod = couples = gifts = 0
     best = None  # (время объявления, cfg)
     for g in guilds:
         if str(g.id) not in bot.store.data:
@@ -2249,6 +2254,7 @@ def presence_vars() -> dict:
         sm = fines_summary(cfg)
         fo, fr_, fod = fo + sm["open"], fr_ + sm["review"], fod + sm["overdue"]
         couples += len(cfg["family"]["spouse"]) // 2
+        gifts += cfg["family"]["gifts_total"]
         if cfg["announce_channel"] and cfg["collect_channel"]:
             try:
                 nxt = next_announce(cfg)
@@ -2257,7 +2263,7 @@ def presence_vars() -> dict:
             if best is None or nxt < best[0]:
                 best = (nxt, cfg)
     v = {"servers": len(guilds), "members": sum(g.member_count or 0 for g in guilds), "lists": lists,
-         "records": records, "frozen": frozen_n, "fines_open": fo, "fines_review": fr_, "fines_overdue": fod, "couples": couples, "uptime": fmt_delta(time.time() - bot.started_at),
+         "records": records, "frozen": frozen_n, "fines_open": fo, "fines_review": fr_, "fines_overdue": fod, "couples": couples, "gifts": gifts, "uptime": fmt_delta(time.time() - bot.started_at),
          "ping": f"{bot.latency * 1000:.0f} мс" if bot.latency == bot.latency else "—", "version": BOT_VERSION}
     if best is None:
         v.update(next="расписание не настроено", next_in="—", next_date="—", collect="—", collect_people=0)
@@ -4014,6 +4020,28 @@ FAMILY_KINDS = {
 PROPOSAL_TTL = 24 * 3600
 MAX_PENDING_OUT = 3
 MAX_PARENTS = 2
+RINGS = {   # ключ: (значок, название, шуточная подпись, цвет)
+    "gold": ("✨", "Золотое", "Классика, которая не выходит из моды.", discord.Colour.from_rgb(240, 190, 60)),
+    "silver": ("🌙", "Серебряное", "Скромно, со вкусом и без лишней показухи.", discord.Colour.from_rgb(190, 195, 210)),
+    "platinum": ("👑", "Платиновое", "Для тех, кто не привык экономить на любви.", discord.Colour.from_rgb(150, 190, 225)),
+    "diamond": ("💎", "Бриллиантовое", "Сияет так, что видно из соседнего канала.", discord.Colour.from_rgb(120, 220, 255)),
+    "wooden": ("🪵", "Деревянное", "Экологично, оригинально и даже без занозы.", discord.Colour.from_rgb(150, 105, 60)),
+    "paperclip": ("📎", "Из скрепки", "Главное не материал, а то, что внутри. Скрепка тоже внутри.", discord.Colour.from_rgb(170, 170, 170)),
+}
+GIFTS = {   # ключ: (значок, название, подпись)
+    "rose": ("🌹", "Роза", "Классика, которая никогда не подводит."),
+    "bouquet": ("💐", "Букет", "Целое поле цветов в одном флаконе."),
+    "chocolate": ("🍫", "Шоколадка", "Работает на любые настроения."),
+    "teddy": ("🧸", "Плюшевый мишка", "Обнимает лучше, чем некоторые люди."),
+    "cake": ("🎂", "Торт", "Свечи задувать лично, желание загадывать вслух."),
+    "coffee": ("☕", "Кофе", "Утро без него добрым не бывает."),
+    "pizza": ("🍕", "Пицца", "Универсальный язык любви."),
+    "letter": ("💌", "Любовное письмо", "Читать в тишине и с выражением."),
+    "trophy": ("🏆", "Кубок «Лучший в семье»", "Награда обязывает быть лучшим и дальше."),
+    "gem": ("💎", "Бриллиант", "Редкий подарок. Берегите, он виртуальный, но искренний."),
+    "receipt": ("🧾", "Оплаченный за вас штраф", "Шуточный подарок мечты. Реально ничего не оплачивает, увы."),
+    "rocket": ("🚀", "Ракета до луны", "Хватит на двоих, обратный билет не включён."),
+}
 NAME_STOP = {"siberyak", "сибиряк", "lead", "own", "dep", "vzp", "grm", "recrut"}
 
 
@@ -4101,18 +4129,35 @@ def check_kind(cfg: dict, kind: str, a: int, b: int) -> Optional[str]:
     return {"marry": check_marry, "adopt": check_adopt, "bestie": check_bestie}[kind](cfg, a, b)
 
 
-def link_apply(cfg: dict, kind: str, a: int, b: int):
+def link_apply(cfg: dict, kind: str, a: int, b: int, ring: Optional[str] = None):
     now = int(time.time())
     f = fam(cfg)
     if kind == "marry":
-        f["spouse"][str(a)] = {"with": b, "since": now}
-        f["spouse"][str(b)] = {"with": a, "since": now}
+        rec = {"since": now, "ring": ring if ring in RINGS else "gold", "engraving": ""}
+        f["spouse"][str(a)] = {"with": b, **rec}
+        f["spouse"][str(b)] = {"with": a, **rec}
     elif kind == "bestie":
         f["bestie"][str(a)] = {"with": b, "since": now}
         f["bestie"][str(b)] = {"with": a, "since": now}
     else:
         f["parents"].setdefault(str(b), []).append(a)
     bot.store.save()
+
+
+def ring_of(cfg: dict, uid: int):
+    """(ключ, значок, название, гравировка) кольца супругов или None, если участник не в браке."""
+    rec = fam(cfg)["spouse"].get(str(uid))
+    if not rec:
+        return None
+    key = rec.get("ring") if rec.get("ring") in RINGS else "gold"
+    return key, RINGS[key][0], RINGS[key][1], rec.get("engraving", "")
+
+
+def ring_line(cfg: dict, uid: int) -> str:
+    r = ring_of(cfg, uid)
+    if not r:
+        return ""
+    return f"{r[1]} {r[2]} кольцо" + (f" с гравировкой «{r[3]}»" if r[3] else "")
 
 
 def link_remove(cfg: dict, kind: str, uid: int) -> Optional[int]:
@@ -4131,6 +4176,8 @@ def reset_user(cfg: dict, uid: int):
     link_remove(cfg, "spouse", uid)
     link_remove(cfg, "bestie", uid)
     f = fam(cfg)
+    f["gifts"].pop(str(uid), None)
+    f["gift_day"].pop(str(uid), None)
     f["parents"].pop(str(uid), None)
     for c in list(f["parents"]):
         f["parents"][c] = [p for p in f["parents"][c] if p != uid]
@@ -4163,11 +4210,13 @@ def proposal_text(p: dict) -> str:
 
 def proposal_embed(p: dict, result: Optional[str] = None, colour: Optional[discord.Colour] = None) -> discord.Embed:
     emoji, title, col = FAMILY_KINDS[p["kind"]]
-    e = discord.Embed(title=f"{emoji} {title}", colour=colour or col)
+    ring = RINGS[p["ring"]] if p.get("ring") in RINGS else None
+    e = discord.Embed(title=f"{emoji} {title}", colour=colour or (ring[3] if ring and not result else col))
+    ring_txt = f"\nКольцо: **{ring[0]} {ring[1]}**. {ring[2]}" if ring else ""
     if result:
-        e.description = f"{proposal_text(p)}\n\n**{result}**"
+        e.description = f"{proposal_text(p)}{ring_txt}\n\n**{result}**"
     else:
-        e.description = (f"{proposal_text(p)}\n\nОтветить может только <@{p['to']}>. "
+        e.description = (f"{proposal_text(p)}{ring_txt}\n\nОтветить может только <@{p['to']}>. "
                          f"Предложение действует до <t:{p['expires']}:t> (<t:{p['expires']}:R>).")
     return e
 
@@ -4225,14 +4274,15 @@ async def handle_family_button(i: discord.Interaction, act: str, pid: int):
     if err:
         return await i.response.edit_message(embed=proposal_embed(p, f"⚠️ Уже не получится: {err}", discord.Colour.dark_grey()),
                                              view=None, allowed_mentions=NOMENTION)
-    link_apply(cfg, p["kind"], p["from"], p["to"])
-    done = {"marry": ("💒 Свадьба состоялась! Горько! 🎉", discord.Colour.from_rgb(235, 140, 200)),
+    link_apply(cfg, p["kind"], p["from"], p["to"], p.get("ring"))
+    wed = RINGS.get(p.get("ring") or "gold", RINGS["gold"])
+    done = {"marry": (f"💒 Свадьба состоялась! Обменялись кольцами: {wed[0]} {wed[1]}. Горько! 🎉", wed[3]),
             "adopt": ("🍼 В семье пополнение! Поздравляем! 🎉", discord.Colour.from_rgb(120, 190, 235)),
             "bestie": ("🤝 Теперь вы лучшие друзья! 🎉", discord.Colour.from_rgb(250, 200, 80))}[p["kind"]]
     await i.response.edit_message(embed=proposal_embed(p, done[0], done[1]), view=None, allowed_mentions=NOMENTION)
 
 
-async def send_proposal(i: discord.Interaction, kind: str, target: discord.Member):
+async def send_proposal(i: discord.Interaction, kind: str, target: discord.Member, ring: Optional[str] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
         return await i.response.send_message(err, ephemeral=True)
@@ -4254,6 +4304,8 @@ async def send_proposal(i: discord.Interaction, kind: str, target: discord.Membe
     f["next_pid"] += 1
     p = {"id": pid, "kind": kind, "from": i.user.id, "to": target.id, "created": now, "expires": now + PROPOSAL_TTL,
          "channel": i.channel_id, "message": None}
+    if kind == "marry":
+        p["ring"] = ring if ring in RINGS else "gold"
     f["proposals"][str(pid)] = p
     bot.store.save()
     await i.response.send_message(content=f"<@{target.id}>", embed=proposal_embed(p), view=proposal_view(pid),
@@ -4446,10 +4498,11 @@ fm = app_commands.Group(name="family", description="Семейные отнош�
                         guild_only=True)
 
 
-@fm.command(name="marry", description="Предложить виртуальный брак")
-@app_commands.describe(user="Кому предлагаете")
-async def cmd_fm_marry(i: discord.Interaction, user: discord.Member):
-    await send_proposal(i, "marry", user)
+@fm.command(name="marry", description="Предложить виртуальный брак (можно выбрать кольцо)")
+@app_commands.describe(user="Кому предлагаете", ring="Какое кольцо подарить (по умолчанию золотое)")
+@app_commands.choices(ring=[app_commands.Choice(name=f"{v[0]} {v[1]}", value=k) for k, v in RINGS.items()])
+async def cmd_fm_marry(i: discord.Interaction, user: discord.Member, ring: Optional[app_commands.Choice[str]] = None):
+    await send_proposal(i, "marry", user, ring.value if ring else None)
 
 
 @fm.command(name="adopt", description="Усыновить участника")
@@ -4562,7 +4615,8 @@ async def cmd_fm_profile(i: discord.Interaction, user: Optional[discord.Member] 
     e.set_thumbnail(url=t.display_avatar.url)
     sp = spouse_of(cfg, t.id)
     e.add_field(name="💍 Семейное положение",
-                value=(f"В браке с <@{sp}>\nВместе: {days_since(f['spouse'][str(t.id)]['since'])}" if sp else "Свободен(на)"))
+                value=(f"В браке с <@{sp}>\n{ring_line(cfg, t.id)}\nВместе: {days_since(f['spouse'][str(t.id)]['since'])}"
+                       if sp else "Свободен(на)"))
     b_ = bestie_of(cfg, t.id)
     e.add_field(name="🤝 Лучший друг",
                 value=(f"<@{b_}>\nВместе: {days_since(f['bestie'][str(t.id)]['since'])}" if b_ else "Пока нет"))
@@ -4570,6 +4624,9 @@ async def cmd_fm_profile(i: discord.Interaction, user: Optional[discord.Member] 
     e.add_field(name="👨‍👧 Родители", value=" ".join(f"<@{p}>" for p in ps) or "Нет", inline=False)
     e.add_field(name="🧒 Дети", value=(" ".join(f"<@{k}>" for k in ks[:10]) + (f" и ещё {len(ks) - 10}" if len(ks) > 10 else "")) or "Нет")
     e.add_field(name="👫 Братья и сёстры", value=" ".join(f"<@{k}>" for k in sb[:10]) or "Нет")
+    got = f["gifts"].get(str(t.id), {})
+    e.add_field(name="🎁 Подарки", value=(f"Получено: {sum(got.get('got', {}).values())} · подарено: {got.get('sent', 0)}\n"
+                                          f"Коллекция: {cmd_mention('family gifts')}") if got else "Пока без подарков", inline=False)
     e.set_footer(text="Семейное древо: /family familytree")
     await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
 
@@ -4592,19 +4649,134 @@ async def cmd_fm_ship(i: discord.Interaction, user1: discord.Member, user2: disc
     await i.response.send_message(embed=compat_embed(i.guild, cfg, user1, user2, ship=True), allowed_mentions=NOMENTION)
 
 
-@fm.command(name="settings", description="Настройки семейных команд: включить и ограничить каналом (для управляющих)")
+def today(cfg: dict) -> str:
+    return datetime.now(ZoneInfo(cfg["tz"])).strftime("%Y-%m-%d")
+
+
+def gift_record(f: dict, uid: int) -> dict:
+    return f["gifts"].setdefault(str(uid), {"got": {}, "recent": [], "sent": 0})
+
+
+@fm.command(name="ring", description="Кольцо супругов: посмотреть, сменить вид или заказать гравировку")
+@app_commands.describe(style="Новый вид кольца (для обоих супругов)", engraving="Гравировка до 30 символов («-» — убрать)")
+@app_commands.choices(style=[app_commands.Choice(name=f"{v[0]} {v[1]}", value=k) for k, v in RINGS.items()])
+async def cmd_fm_ring(i: discord.Interaction, style: Optional[app_commands.Choice[str]] = None,
+                      engraving: Optional[app_commands.Range[str, 1, 30]] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    sp = spouse_of(cfg, i.user.id)
+    if not sp:
+        return await i.response.send_message(f"ℹ️ Кольцо бывает только у супругов. Начать можно с {cmd_mention('family marry')}.",
+                                             ephemeral=True)
+    f = fam(cfg)
+    changed = []
+    if style is not None or engraving is not None:
+        for uid in (i.user.id, sp):
+            rec = f["spouse"][str(uid)]
+            if style is not None:
+                rec["ring"] = style.value
+            if engraving is not None:
+                rec["engraving"] = "" if engraving.strip() == "-" else engraving.strip()
+        bot.store.save()
+        changed = [x for x in (style and "вид кольца", engraving and "гравировка") if x]
+    key, emoji, name, eng = ring_of(cfg, i.user.id)
+    e = discord.Embed(title=f"{emoji} Кольцо: {name}", colour=RINGS[key][3],
+                      description=f"{RINGS[key][2]}\n\n<@{i.user.id}> 💍 <@{sp}>"
+                                  + (f"\nГравировка: **«{eng}»**" if eng else "\nГравировки пока нет."))
+    e.set_footer(text=f"Вместе: {days_since(f['spouse'][str(i.user.id)]['since'])}"
+                      + ("" if changed else " · сменить: /family ring"))
+    if changed:
+        e.title = f"{emoji} Кольцо обновлено: {name}"
+    await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
+
+
+@fm.command(name="gift", description="Подарить подарок участнику")
+@app_commands.describe(user="Кому дарите", item="Что дарите", message="Тёплые слова к подарку (необязательно)")
+@app_commands.choices(item=[app_commands.Choice(name=f"{v[0]} {v[1]}", value=k) for k, v in GIFTS.items()])
+async def cmd_fm_gift(i: discord.Interaction, user: discord.Member, item: app_commands.Choice[str],
+                      message: Optional[app_commands.Range[str, 1, 150]] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    f = fam(cfg)
+    limit = f["gift_limit"]
+    if limit <= 0:
+        return await i.response.send_message("ℹ️ Подарки на этом сервере выключены.", ephemeral=True)
+    if user.bot:
+        return await i.response.send_message("🤖 Боты подарки не принимают: у них нет ни рук, ни карманов.", ephemeral=True)
+    if user.id == i.user.id:
+        return await i.response.send_message("🎁 Дарить подарки самому себе грустно. Выберите кого-нибудь ещё!", ephemeral=True)
+    day = today(cfg)
+    used = f["gift_day"].get(str(i.user.id), {})
+    n = used.get("n", 0) if used.get("day") == day else 0
+    if n >= limit:
+        return await i.response.send_message(
+            f"ℹ️ На сегодня подарки закончились ({limit} в сутки). Завтра можно снова!", ephemeral=True)
+    emoji, name, flavor = GIFTS[item.value]
+    f["gift_day"][str(i.user.id)] = {"day": day, "n": n + 1}
+    now = int(time.time())
+    g = gift_record(f, user.id)
+    g["got"][item.value] = g["got"].get(item.value, 0) + 1
+    g["recent"].append({"from": i.user.id, "item": item.value, "ts": now, "msg": (message or "").strip()})
+    del g["recent"][:-20]
+    gift_record(f, i.user.id)["sent"] += 1
+    f["gifts_total"] += 1
+    bot.store.save()
+    a, b = i.user.id, user.id
+    bonus = ("💍 Подарок любимому человеку: сердце растаяло." if spouse_of(cfg, a) == b else
+             "🤝 Лучшие друзья умеют удивлять." if bestie_of(cfg, a) == b else
+             "👨‍👧 Семейная традиция: баловать своих." if (b in parents_of(cfg, a) or a in parents_of(cfg, b)) else "")
+    e = discord.Embed(title="🎁 Подарок", colour=discord.Colour.from_rgb(250, 160, 190),
+                      description=f"<@{a}> дарит <@{b}>:\n# {emoji} {name}\n*{flavor}*"
+                                  + (f"\n\n> {message.strip()}" if message else "") + (f"\n\n{bonus}" if bonus else ""))
+    e.set_footer(text=f"Подарков у дарителя сегодня: {n + 1} из {limit} · у получателя в коллекции: {sum(g['got'].values())}")
+    await i.response.send_message(content=f"<@{b}>", embed=e, allowed_mentions=discord.AllowedMentions(users=[user]))
+
+
+@fm.command(name="gifts", description="Коллекция подарков участника")
+@app_commands.describe(user="Чью коллекцию показать (по умолчанию — вашу)")
+async def cmd_fm_gifts(i: discord.Interaction, user: Optional[discord.Member] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    t = user or i.user
+    g = fam(cfg)["gifts"].get(str(t.id))
+    if not g or not (g["got"] or g["sent"]):
+        return await i.response.send_message(
+            f"📦 У {short_name(t)} пока пусто. Исправить можно командой {cmd_mention('family gift')}.", ephemeral=True)
+    total = sum(g["got"].values())
+    e = discord.Embed(title=f"🎁 Подарки: {short_name(t)}", colour=discord.Colour.from_rgb(250, 160, 190))
+    e.set_thumbnail(url=t.display_avatar.url)
+    top = sorted(g["got"].items(), key=lambda kv: -kv[1])
+    e.description = (f"Получено: **{total}** · подарено: **{g['sent']}**"
+                     + (f"\nЛюбимый подарок: {GIFTS[top[0][0]][0]} **{GIFTS[top[0][0]][1]}** (×{top[0][1]})" if top else ""))
+    if g["got"]:
+        e.add_field(name="Коллекция", value="\n".join(f"{GIFTS[k][0]} {GIFTS[k][1]} ×{n}" for k, n in
+                                                        sorted(g["got"].items(), key=lambda kv: -kv[1]))[:1024], inline=False)
+    if g["recent"]:
+        e.add_field(name="Последние подарки", value="\n".join(
+            f"{GIFTS[x['item']][0]} от <@{x['from']}> · <t:{x['ts']}:d>" + (f" — «{x['msg']}»" if x.get("msg") else "")
+            for x in reversed(g["recent"][-5:]))[:1024], inline=False)
+    await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
+
+
+@fm.command(name="settings", description="Настройки семейных команд: включить, канал, лимит подарков (для управляющих)")
 @app_commands.describe(enabled="Включить или выключить семейные команды на сервере",
-                       channel="Разрешить команды только в этом канале", anywhere="Снять ограничение по каналу")
+                       channel="Разрешить команды только в этом канале", anywhere="Снять ограничение по каналу",
+                       gift_limit="Сколько подарков в сутки может подарить один участник (0 — выключить подарки)")
 async def cmd_fm_settings(i: discord.Interaction, enabled: Optional[bool] = None,
-                          channel: Optional[discord.TextChannel] = None, anywhere: bool = False):
+                          channel: Optional[discord.TextChannel] = None, anywhere: bool = False,
+                          gift_limit: Optional[app_commands.Range[int, 0, 50]] = None):
     cfg = bot.store.cfg(i.guild_id)
     f = fam(cfg)
-    if enabled is None and channel is None and not anywhere:
+    if enabled is None and channel is None and not anywhere and gift_limit is None:
         return await i.response.send_message(
             f"**Семейные команды:** {'включены' if f['enabled'] else 'выключены'}\n"
             f"**Канал:** {'<#%d>' % f['channel'] if f['channel'] else 'любой'}\n"
+            f"**Подарков в сутки на участника:** {f['gift_limit'] if f['gift_limit'] else 'выключены'}\n"
             f"**Пар в браке:** {len(f['spouse']) // 2} · **лучших друзей:** {len(f['bestie']) // 2} · "
-            f"**ожидающих предложений:** {len(f['proposals'])}", ephemeral=True)
+            f"**подарено:** {f['gifts_total']} · **ожидающих предложений:** {len(f['proposals'])}", ephemeral=True)
     ok, text = ann_decision(i.user, cfg, "family_settings")
     if not ok:
         return await i.response.send_message(text, ephemeral=True)
@@ -4614,6 +4786,8 @@ async def cmd_fm_settings(i: discord.Interaction, enabled: Optional[bool] = None
         f["channel"] = channel.id
     if anywhere:
         f["channel"] = None
+    if gift_limit is not None:
+        f["gift_limit"] = gift_limit
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "settings", "Изменены настройки семейных команд (`/family settings`)",
                 is_creator(i.user) and not ann_decision(i.user, cfg, "family_settings", False)[0])
