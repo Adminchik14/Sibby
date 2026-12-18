@@ -11,6 +11,7 @@
 """
 import asyncio
 import copy
+import hashlib
 import io
 import json
 import logging
@@ -18,6 +19,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import time
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
@@ -34,7 +36,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "9.1"
+BOT_VERSION = "11.0"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -51,6 +53,7 @@ PRESENCE_VARS_DOC = {
     "lists": "число списков составов",
     "records": "число записей во всех списках составов",
     "frozen": "на скольких серверах включена заморозка",
+    "couples": "число пар в браке на всех серверах (/family marry)",
     "fines_open": "число открытых штрафов (в работе) на всех серверах",
     "fines_review": "сколько штрафов, оплат и обжалований ждут решения",
     "fines_overdue": "число просроченных штрафов",
@@ -142,6 +145,19 @@ DEFAULTS = {
     "use_unfixed": False,    # использовать выбранное, даже если не нажали «Зафиксировать»
     "collect_ping": True,    # пинговать тех, кто может вносить данные, при создании сбора
     "rosters": {},           # списки составов (/roster ...)
+    "family": {              # семейные отношения (/family ...)
+        "enabled": True,
+        "channel": None,          # если задан — команды работают только в этом канале (управляющих это не касается)
+        "spouse": {},             # id -> {"with": id, "since": время}  (связь записана с обеих сторон)
+        "bestie": {},             # id -> {"with": id, "since": время}  (с обеих сторон)
+        "parents": {},            # id ребёнка -> [id родителей] (до двух)
+        "proposals": {},          # номер -> ожидающее предложение (брак, усыновление, дружба)
+        "next_pid": 1,
+    },
+    "cleanup": {             # автоочистка хранилища (/cleanup ...)
+        "journal": {"every_days": 0, "keep_days": 30, "next": None, "last": None, "last_removed": 0},
+        "fines": {"every_days": 0, "keep_days": 90, "next": None, "last": None, "last_removed": 0},
+    },
     "fines": {               # система штрафов (/fines ...)
         "next_id": 1,
         "channel": None,          # единый канал заявок: оплаты и обжалования
@@ -188,6 +204,12 @@ class Store:
             c["freeze"].setdefault(k, copy.deepcopy(v))
         for k, v in DEFAULTS["fines"].items():
             c["fines"].setdefault(k, copy.deepcopy(v))
+        for k, v in DEFAULTS["family"].items():
+            c["family"].setdefault(k, copy.deepcopy(v))
+        for tgt, base in DEFAULTS["cleanup"].items():
+            c["cleanup"].setdefault(tgt, {})
+            for k, v in base.items():
+                c["cleanup"][tgt].setdefault(k, v)
         for a in ("issue", "review"):
             c["fines"]["access"].setdefault(a, {"users": [], "roles": []})
         # Миграция со старой версии: общий список «редакторов» -> права на внесение/фиксацию/изменение
@@ -279,9 +301,9 @@ def override_for(member: discord.Member, cfg: dict, action: str) -> bool:
 
 # ───────────────────────────── журнал действий и привилегий ─────────────────────────────
 JOURNAL_MAX = 300
-KIND_EMOJI = {"fines": "💸", "freeze": "❄️", "immunity": "🛡", "access": "🔐", "creator": "👑", "action": "📋",
+KIND_EMOJI = {"cleanup": "🧹", "fines": "💸", "freeze": "❄️", "immunity": "🛡", "access": "🔐", "creator": "👑", "action": "📋",
               "settings": "⚙️", "roster": "📚", "publish": "📣"}
-KIND_NAMES = {"fines": "Штрафы", "freeze": "Заморозка", "immunity": "Иммунитет и привилегии", "access": "Выдача доступа",
+KIND_NAMES = {"cleanup": "Очистка хранилища", "fines": "Штрафы", "freeze": "Заморозка", "immunity": "Иммунитет и привилегии", "access": "Выдача доступа",
               "creator": "Действия создателя", "action": "Сбор и объявления", "settings": "Настройки",
               "roster": "Списки составов", "publish": "Публикации"}
 
@@ -567,12 +589,14 @@ class AnnounceBot(discord.Client):
         self.tree.add_command(cg)
         self.tree.add_command(au)
         self.tree.add_command(fn)
-        self.add_dynamic_items(FineButton, FinePageButton, FineListButton)   # кнопки штрафов работают и после перезапуска бота
+        self.tree.add_command(cl)
+        self.tree.add_command(fm)
+        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton)   # кнопки штрафов работают и после перезапуска бота
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
-        log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s", BOT_VERSION,
+        log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
                  ", ".join(c.name for c in fz.commands), ", ".join(c.name for c in cg.commands),
-                 ", ".join(c.name for c in au.commands), ", ".join(c.name for c in fn.commands))
+                 ", ".join(c.name for c in au.commands), ", ".join(c.name for c in fn.commands), ", ".join(c.name for c in cl.commands), ", ".join(c.name for c in fm.commands))
         if not SYNC_GUILDS:
             try:
                 synced = await self.tree.sync()
@@ -589,6 +613,8 @@ class AnnounceBot(discord.Client):
         presence_loop.start()
         freeze_watch.start()
         fines_watch.start()
+        cleanup_loop.start()
+        family_watch.start()
         creator_refresh.start()
 
     async def sync_guild(self, guild: discord.Guild) -> bool:
@@ -921,6 +947,20 @@ def build_status(cfg: dict, guild_id: int) -> discord.Embed:
                f"ЛС-уведомления: {'вкл' if fi['notify_dm'] else 'выкл'} · "
                f"запрет рассматривать свои штрафы: {'вкл' if fi['self_review'] else 'выкл'}")[:1024],
         inline=False)
+
+    fa = cfg["family"]
+    e.add_field(name="💞 Семейные команды",
+                value=(f"{'включены' if fa['enabled'] else 'выключены'}"
+                       + (f", только в <#{fa['channel']}>" if fa["channel"] else ", в любом канале")
+                       + f" · пар: {len(fa['spouse']) // 2} · лучших друзей: {len(fa['bestie']) // 2} · "
+                       f"усыновлений: {sum(len(v) for v in fa['parents'].values())}"), inline=False)
+
+    cu = cfg["cleanup"]
+    def _auto(t):
+        a = cu[t]
+        return (f"каждые {a['every_days']} дн., хранить {a['keep_days']} дн., следующая <t:{a['next']}:R>"
+                if a["every_days"] and a.get("next") else "выключена")
+    e.add_field(name="🧹 Автоочистка", value=f"Журнал: {_auto('journal')}\nЗавершённые штрафы: {_auto('fines')}", inline=False)
 
     st = cfg["state"]
     if st:
@@ -2197,7 +2237,7 @@ def fmt_delta(secs: int) -> str:
 def presence_vars() -> dict:
     guilds = list(bot.guilds)
     lists = records = frozen_n = 0
-    fo = fr_ = fod = 0
+    fo = fr_ = fod = couples = 0
     best = None  # (время объявления, cfg)
     for g in guilds:
         if str(g.id) not in bot.store.data:
@@ -2208,6 +2248,7 @@ def presence_vars() -> dict:
         frozen_n += 1 if frozen(cfg) else 0
         sm = fines_summary(cfg)
         fo, fr_, fod = fo + sm["open"], fr_ + sm["review"], fod + sm["overdue"]
+        couples += len(cfg["family"]["spouse"]) // 2
         if cfg["announce_channel"] and cfg["collect_channel"]:
             try:
                 nxt = next_announce(cfg)
@@ -2216,7 +2257,7 @@ def presence_vars() -> dict:
             if best is None or nxt < best[0]:
                 best = (nxt, cfg)
     v = {"servers": len(guilds), "members": sum(g.member_count or 0 for g in guilds), "lists": lists,
-         "records": records, "frozen": frozen_n, "fines_open": fo, "fines_review": fr_, "fines_overdue": fod, "uptime": fmt_delta(time.time() - bot.started_at),
+         "records": records, "frozen": frozen_n, "fines_open": fo, "fines_review": fr_, "fines_overdue": fod, "couples": couples, "uptime": fmt_delta(time.time() - bot.started_at),
          "ping": f"{bot.latency * 1000:.0f} мс" if bot.latency == bot.latency else "—", "version": BOT_VERSION}
     if best is None:
         v.update(next="расписание не настроено", next_in="—", next_date="—", collect="—", collect_people=0)
@@ -3628,6 +3669,969 @@ async def cmd_f_settings(i: discord.Interaction, currency: Optional[app_commands
                 is_creator(i.user) and not ann_decision(i.user, cfg, "fines_settings", False)[0])
     await i.response.send_message("✅ Настройки штрафов сохранены. Проверить: `/fines settings` без параметров.",
                                   ephemeral=True)
+
+
+# ───────────────────────────── очистка хранилища (/cleanup) ─────────────────────────────
+# Всё, что бот хранит, лежит в одном файле data.json. Чистится только то, что можно безопасно удалить:
+#   • журнал действий и привилегий (записи вмешательства создателя 👑 удаляет только создатель бота или его команда);
+#   • завершённые штрафы (оплачены, отклонены, отменены) — открытые штрафы никогда не затрагиваются;
+#   • (создатель) данные серверов, на которых бота уже нет;
+#   • (создатель) кэши на хостинге: __pycache__, кэш pip, временный файл данных.
+# Автоочистка приостанавливается, пока на сервере включена заморозка.
+CLEAN_TARGETS = {"journal": "Журнал действий", "fines": "Завершённые штрафы"}
+CLOSED_FINES = ("paid", "rejected", "cancelled")
+FREQ_CHOICES = [(0, "Отключить"), (7, "Раз в неделю"), (14, "Раз в 2 недели"), (30, "Раз в месяц"),
+                (60, "Раз в 2 месяца"), (90, "Раз в 3 месяца"), (180, "Раз в полгода")]
+
+
+def json_size(obj) -> int:
+    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+def fmt_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} Б"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} КБ".replace(".", ",")
+    return f"{n / 1024 / 1024:.1f} МБ".replace(".", ",")
+
+
+def parse_date(text: str, tz: str, end: bool = False) -> int:
+    """ДД.ММ.ГГГГ в часовом поясе сервера -> время. end=True — конец этого дня."""
+    d = datetime.strptime(text.strip(), "%d.%m.%Y")
+    d = d.replace(hour=23, minute=59, second=59) if end else d
+    return int(d.replace(tzinfo=ZoneInfo(tz)).timestamp())
+
+
+def make_predicate(cfg: dict, older_than: Optional[int], date_from: Optional[str], date_to: Optional[str],
+                   everything: bool):
+    """Условие отбора по времени и его описание. Нужно выбрать ровно один способ."""
+    modes = (1 if older_than else 0) + (1 if (date_from or date_to) else 0) + (1 if everything else 0)
+    if modes != 1:
+        raise ValueError("Выберите ровно один способ: `older_than_days`, период (`date_from` и/или `date_to`) "
+                         "или `everything`.")
+    if everything:
+        return (lambda ts: True), "всё за всё время"
+    if older_than:
+        cutoff = int(time.time()) - older_than * 86400
+        return (lambda ts: ts < cutoff), f"старше {older_than} дн."
+    try:
+        lo = parse_date(date_from, cfg["tz"]) if date_from else 0
+        hi = parse_date(date_to, cfg["tz"], end=True) if date_to else 10 ** 12
+    except ValueError:
+        raise ValueError("Дата должна быть в формате ДД.ММ.ГГГГ, например 31.12.2026.")
+    if lo > hi:
+        raise ValueError("Начало периода позже его конца.")
+    text = "за период " + (f"с {date_from.strip()} " if date_from else "") + (f"по {date_to.strip()}" if date_to else "")
+    return (lambda ts: lo <= ts <= hi), text.strip()
+
+
+def plan_cleanup(cfg: dict, target: str, pred, kind: Optional[str] = None, include_protected: bool = False):
+    """Что будет удалено: (список записей, сколько защищённых записей пропущено)."""
+    if target == "journal":
+        sel, protected = [], 0
+        for x in cfg["journal"]:
+            if (kind and x["kind"] != kind) or not pred(x["ts"]):
+                continue
+            if x.get("override") and not include_protected:
+                protected += 1
+                continue
+            sel.append(x)
+        return sel, protected
+    return [f for f in cfg["fines"]["items"].values() if f["status"] in CLOSED_FINES and pred(f["updated"])], 0
+
+
+def apply_cleanup(cfg: dict, target: str, items: list) -> int:
+    if target == "journal":
+        ids = {id(x) for x in items}
+        cfg["journal"] = [x for x in cfg["journal"] if id(x) not in ids]
+    else:
+        for f in items:
+            cfg["fines"]["items"].pop(str(f["id"]), None)
+    bot.store.save()
+    return len(items)
+
+
+def host_targets(base: Optional[Path] = None) -> list:
+    """Что можно безопасно удалить на хостинге: (название, путь). Только эти конкретные пути, ничего больше."""
+    base = base or Path(__file__).resolve().parent
+    out = [("Кэш Python (__pycache__)", p) for p in [base / "__pycache__", *sorted(base.glob("*/__pycache__"))]
+           if p.is_dir()]
+    tmp = DATA_FILE.with_suffix(".tmp")
+    if tmp.is_file():
+        out.append(("Временный файл данных", tmp))
+    pip = Path(os.environ.get("PIP_CACHE_DIR") or (Path.home() / ".cache" / "pip"))
+    if pip.is_dir() and pip.name == "pip":
+        out.append(("Кэш pip", pip))
+    return out
+
+
+def path_size(p: Path) -> int:
+    if p.is_file():
+        return p.stat().st_size
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+
+
+def remove_path(p: Path):
+    if p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+    else:
+        p.unlink(missing_ok=True)
+
+
+def orphan_servers() -> list:
+    """Серверы, данные которых лежат в файле, но бота на них уже нет (только когда бот полностью запущен)."""
+    return [gid for gid in bot.store.data if not bot.get_guild(int(gid))] if bot.is_ready() else []
+
+
+cl = app_commands.Group(name="cleanup", description="Очистка хранилища: журнал, штрафы, кэши хостинга", guild_only=True)
+
+
+def cleanup_gate(i: discord.Interaction, cfg: dict) -> Optional[str]:
+    ok, text = ann_decision(i.user, cfg, "cleanup")   # как остальные настройки: управляющие, при заморозке — «контролёры»
+    return None if ok else text
+
+
+def only_creator(i: discord.Interaction) -> Optional[str]:
+    if is_creator(i.user):
+        return None
+    return "🚫 Эта очистка доступна только создателю бота" + (" и его команде." if team_mode_on() and bot.team_ids else ".")
+
+
+CLEAN_TARGET_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in CLEAN_TARGETS.items()]
+
+
+@cl.command(name="status", description="Сколько места занимают данные и как настроена автоочистка")
+async def cmd_cl_status(i: discord.Interaction):
+    cfg = bot.store.cfg(i.guild_id)
+    if not (is_manager(i.user) or is_freeze_controller(i.user, cfg) or is_creator(i.user)):
+        return await i.response.send_message("🚫 Нужны права «Управление сервером» или доступ «контролёра».", ephemeral=True)
+    jr = cfg["journal"]
+    closed = [f for f in cfg["fines"]["items"].values() if f["status"] in CLOSED_FINES]
+    protected = sum(1 for x in jr if x.get("override"))
+    parts = {"Журнал": json_size(jr), "Штрафы": json_size(cfg["fines"]), "Списки составов": json_size(cfg["rosters"])}
+    parts["Остальное"] = max(0, json_size({k: v for k, v in cfg.items() if k not in ("journal", "fines", "rosters")}))
+    e = discord.Embed(title="🧹 Хранилище сервера", colour=discord.Colour.blurple())
+    e.add_field(name="Размер данных сервера", value=f"**{fmt_size(sum(parts.values()))}**\n"
+                + "\n".join(f"{k}: {fmt_size(v)}" for k, v in parts.items()), inline=False)
+    oldest = f"<t:{min(x['ts'] for x in jr)}:d>" if jr else "—"
+    e.add_field(name="Журнал", value=f"Записей: {len(jr)} (🔒 защищённых: {protected})\nСамая старая: {oldest}")
+    e.add_field(name="Штрафы", value=f"Всего: {len(cfg['fines']['items'])}\nЗавершённых (можно удалить): {len(closed)}")
+    for t, name in CLEAN_TARGETS.items():
+        a = cfg["cleanup"][t]
+        on = a["every_days"] and a.get("next")
+        e.add_field(name=f"Автоочистка · {name}",
+                    value=(f"каждые **{a['every_days']}** дн., хранить **{a['keep_days']}** дн.\nСледующая: <t:{a['next']}:R>"
+                           if on else "выключена")
+                    + (f"\nПоследняя: <t:{a['last']}:R>, удалено {a['last_removed']}" if a.get("last") else ""),
+                    inline=False)
+    if frozen(cfg):
+        e.add_field(name="🔒 Заморозка", value="Автоочистка приостановлена, пока заморозка включена.", inline=False)
+    if is_creator(i.user):
+        fsize = DATA_FILE.stat().st_size if DATA_FILE.exists() else 0
+        host = host_targets()
+        orphans = orphan_servers()
+        e.add_field(name="👑 Хостинг (видно создателю бота)",
+                    value=(f"Файл данных: **{fmt_size(fsize)}** · серверов в файле: {len(bot.store.data)}\n"
+                           f"Данные серверов, где бота нет: {len(orphans)} ({fmt_size(sum(json_size(bot.store.data[g]) for g in orphans))})\n"
+                           + ("\n".join(f"{n}: {fmt_size(path_size(p))}" for n, p in host) or "Кэшей для очистки нет")),
+                    inline=False)
+    e.set_footer(text="Очистка: /cleanup now · автоочистка: /cleanup auto")
+    await i.response.send_message(embed=e, ephemeral=True)
+
+
+@cl.command(name="now", description="Очистить сразу: журнал или завершённые штрафы за период или за всё время")
+@app_commands.describe(target="Что очистить", older_than_days="Удалить записи старше N дней",
+                       date_from="Период: с даты ДД.ММ.ГГГГ", date_to="Период: по дату ДД.ММ.ГГГГ включительно",
+                       everything="Удалить всё за всё время", kind="Только для журнала: тип записей")
+@app_commands.choices(target=CLEAN_TARGET_CHOICES,
+                      kind=[app_commands.Choice(name=n, value=k) for k, n in KIND_NAMES.items()])
+async def cmd_cl_now(i: discord.Interaction, target: app_commands.Choice[str],
+                     older_than_days: Optional[app_commands.Range[int, 1, 3650]] = None,
+                     date_from: Optional[str] = None, date_to: Optional[str] = None, everything: bool = False,
+                     kind: Optional[app_commands.Choice[str]] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := cleanup_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    try:
+        pred, desc = make_predicate(cfg, older_than_days, date_from, date_to, everything)
+    except ValueError as e:
+        return await i.response.send_message(f"❌ {e}", ephemeral=True)
+    tgt, kv = target.value, (kind.value if kind and target.value == "journal" else None)
+    include_protected = is_creator(i.user)
+    items, protected = plan_cleanup(cfg, tgt, pred, kv, include_protected)
+    if not items:
+        return await i.response.send_message(
+            f"ℹ️ {CLEAN_TARGETS[tgt]} ({desc}): нечего удалять."
+            + (f" Защищённых записей вмешательства создателя 👑 пропущено: {protected}." if protected else ""),
+            ephemeral=True)
+    lines = [f"Удалить записей: **{len(items)}** · **{CLEAN_TARGETS[tgt]}**, {desc}"
+             + (f", тип «{KIND_NAMES[kv]}»" if kv else "") + "?"]
+    if tgt == "journal":
+        prot_in = sum(1 for x in items if x.get("override"))
+        lines.append("🔒 Записи вмешательства создателя 👑: " + (f"будут удалены ({prot_in})." if prot_in else
+                     f"сохранятся ({protected})." if protected else "не затрагиваются."))
+        lines.append("Сама очистка будет записана в журнал.")
+    else:
+        lines.append("Открытые штрафы (на рассмотрении, выписанные, на проверке, обжалуемые) не затрагиваются. "
+                     "Номера удалённых штрафов повторно не используются.")
+    lines.append("Это нельзя отменить.")
+
+    async def do() -> str:
+        cfg2 = bot.store.cfg(i.guild_id)
+        items2, prot2 = plan_cleanup(cfg2, tgt, pred, kv, include_protected)   # состав мог измениться, пока ждали
+        n = apply_cleanup(cfg2, tgt, items2)
+        await audit(i.guild, cfg2, i.user.id, "cleanup",
+                    f"Очистка «{CLEAN_TARGETS[tgt]}» ({desc}): удалено {n}"
+                    + (f", сохранено защищённых 👑: {prot2}" if prot2 else ""),
+                    is_creator(i.user) and not ann_decision(i.user, cfg2, "cleanup", False)[0])
+        return f"✅ Удалено записей: **{n}**. {CLEAN_TARGETS[tgt]}: {desc}."
+
+    def recheck(inter: discord.Interaction) -> Optional[str]:
+        ok, text = ann_decision(inter.user, bot.store.cfg(inter.guild_id), "cleanup")   # права могли пропасть за время ожидания
+        return None if ok else text
+    await i.response.send_message("\n".join(lines), view=ConfirmView(i.user.id, do, recheck=recheck), ephemeral=True)
+
+
+@cl.command(name="auto", description="Автоочистка по расписанию: как часто и сколько дней хранить")
+@app_commands.describe(target="Что чистить автоматически", frequency="Как часто чистить",
+                       keep_days="Сколько дней хранить записи (старше удаляются; 0 — удалять всё). По умолчанию — как период")
+@app_commands.choices(target=CLEAN_TARGET_CHOICES, frequency=[app_commands.Choice(name=n, value=d) for d, n in FREQ_CHOICES])
+async def cmd_cl_auto(i: discord.Interaction, target: app_commands.Choice[str], frequency: app_commands.Choice[int],
+                      keep_days: Optional[app_commands.Range[int, 0, 3650]] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := cleanup_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    a = cfg["cleanup"][target.value]
+    a["every_days"] = frequency.value
+    if frequency.value:
+        a["keep_days"] = keep_days if keep_days is not None else frequency.value
+        a["next"] = int(time.time()) + frequency.value * 86400
+    else:
+        a["next"] = None
+    bot.store.save()
+    text = (f"Автоочистка «{CLEAN_TARGETS[target.value]}»: каждые {frequency.value} дн., хранить {a['keep_days']} дн."
+            if frequency.value else f"Автоочистка «{CLEAN_TARGETS[target.value]}» отключена")
+    await audit(i.guild, cfg, i.user.id, "cleanup", text,
+                is_creator(i.user) and not ann_decision(i.user, cfg, "cleanup", False)[0])
+    await i.response.send_message(
+        f"✅ {text}." + (f"\nПервая очистка: <t:{a['next']}:f>." if a["next"] else "")
+        + ("\nℹ️ Записи вмешательства создателя 👑 автоочисткой не удаляются." if target.value == "journal" else "")
+        + "\nПока включена заморозка, автоочистка приостанавливается.", ephemeral=True)
+
+
+@cl.command(name="servers", description="Удалить данные серверов, на которых бота уже нет (создатель бота)")
+async def cmd_cl_servers(i: discord.Interaction):
+    if (err := only_creator(i)):
+        return await i.response.send_message(err, ephemeral=True)
+    if not bot.is_ready():
+        return await i.response.send_message("ℹ️ Бот ещё запускается, повторите чуть позже.", ephemeral=True)
+    orphans = orphan_servers()
+    if not orphans:
+        return await i.response.send_message("ℹ️ Данных отсутствующих серверов нет.", ephemeral=True)
+    size = sum(json_size(bot.store.data[g]) for g in orphans)
+
+    async def do() -> str:
+        gone = [g for g in orphan_servers() if g in orphans]
+        for g in gone:
+            bot.store.data.pop(g, None)
+        bot.store.save()
+        return f"✅ Удалены данные серверов: {len(gone)}. Освобождено около {fmt_size(size)}."
+    await i.response.send_message(
+        f"Удалить данные **{len(orphans)}** серверов, на которых бота нет (около {fmt_size(size)})? "
+        "Настройки, штрафы и журналы этих серверов исчезнут. Если бота потом вернут на сервер, всё придётся "
+        "настраивать заново.\n`" + "`, `".join(orphans[:10]) + ("`…" if len(orphans) > 10 else "`"),
+        view=ConfirmView(i.user.id, do, recheck=lambda inter: only_creator(inter)), ephemeral=True)
+
+
+@cl.command(name="files", description="Удалить кэши на хостинге: __pycache__, кэш pip, временный файл (создатель бота)")
+async def cmd_cl_files(i: discord.Interaction):
+    if (err := only_creator(i)):
+        return await i.response.send_message(err, ephemeral=True)
+    targets = host_targets()
+    if not targets:
+        return await i.response.send_message("ℹ️ Кэшей для очистки не найдено.", ephemeral=True)
+    sizes = [(n, p, path_size(p)) for n, p in targets]
+
+    async def do() -> str:
+        freed = 0
+        for n, p, sz in sizes:
+            if p.exists():
+                remove_path(p)
+                freed += sz
+        await audit(i.guild, bot.store.cfg(i.guild_id), i.user.id, "cleanup",
+                    f"Очищены кэши на хостинге, освобождено около {fmt_size(freed)}", True)
+        return f"✅ Освобождено около **{fmt_size(freed)}**. Файл данных и код не затронуты."
+    await i.response.send_message(
+        "Будут удалены только эти кэши (бот, настройки и `data.json` не затрагиваются):\n"
+        + "\n".join(f"• {n}: {fmt_size(sz)}" for n, p, sz in sizes)
+        + f"\nИтого: {fmt_size(sum(sz for _, _, sz in sizes))}. Кэши создаются заново при необходимости.",
+        view=ConfirmView(i.user.id, do, recheck=lambda inter: only_creator(inter)), ephemeral=True)
+
+
+@tasks.loop(minutes=30)
+async def cleanup_loop():
+    """Автоочистка по расписанию. Не трогает серверы с включённой заморозкой и записи вмешательства создателя."""
+    now = int(time.time())
+    for gid in list(bot.store.data):
+        guild = bot.get_guild(int(gid))
+        if not guild:
+            continue
+        try:
+            cfg = bot.store.cfg(int(gid))
+            if frozen(cfg):
+                continue
+            for tgt, name in CLEAN_TARGETS.items():
+                a = cfg["cleanup"][tgt]
+                if not (a["every_days"] and a.get("next") and now >= a["next"]):
+                    continue
+                cutoff = now - a["keep_days"] * 86400
+                items, prot = plan_cleanup(cfg, tgt, (lambda ts, c=cutoff: ts <= c), None, False)
+                n = apply_cleanup(cfg, tgt, items)
+                a["last"], a["last_removed"], a["next"] = now, n, now + a["every_days"] * 86400
+                bot.store.save()
+                await audit(guild, cfg, 0, "cleanup",
+                            f"Автоочистка «{name}»: удалено {n}, хранится {a['keep_days']} дн."
+                            + (f", сохранено защищённых 👑: {prot}" if prot else ""))
+        except Exception:
+            log.exception("Ошибка автоочистки (guild %s)", gid)
+
+
+@cleanup_loop.before_loop
+async def _cleanup_wait():
+    await bot.wait_until_ready()
+
+
+# ───────────────────────────── семейные отношения (/family) ─────────────────────────────
+# Шуточные связи между участниками: брак, усыновление, лучшие друзья, семейное древо, шипперство и совместимость.
+# Брак, усыновление и дружба требуют согласия второй стороны (кнопки под сообщением). Это игра: на права, заморозку
+# и штрафы она не влияет, а управляющие могут выключить категорию или ограничить её одним каналом.
+FAMILY_KINDS = {
+    "marry": ("💍", "Предложение руки и сердца", discord.Colour.from_rgb(235, 140, 200)),
+    "adopt": ("👨‍👧", "Усыновление", discord.Colour.from_rgb(120, 190, 235)),
+    "bestie": ("🤝", "Лучшие друзья?", discord.Colour.from_rgb(250, 200, 80)),
+}
+PROPOSAL_TTL = 24 * 3600
+MAX_PENDING_OUT = 3
+MAX_PARENTS = 2
+NAME_STOP = {"siberyak", "сибиряк", "lead", "own", "dep", "vzp", "grm", "recrut"}
+
+
+def fam(cfg: dict) -> dict:
+    return cfg["family"]
+
+
+def spouse_of(cfg: dict, uid: int) -> Optional[int]:
+    rec = fam(cfg)["spouse"].get(str(uid))
+    return rec["with"] if rec else None
+
+
+def bestie_of(cfg: dict, uid: int) -> Optional[int]:
+    rec = fam(cfg)["bestie"].get(str(uid))
+    return rec["with"] if rec else None
+
+
+def parents_of(cfg: dict, uid: int) -> list:
+    return list(fam(cfg)["parents"].get(str(uid), []))
+
+
+def children_of(cfg: dict, uid: int) -> list:
+    return sorted(int(c) for c, ps in fam(cfg)["parents"].items() if uid in ps)
+
+
+def ancestors_of(cfg: dict, uid: int) -> set:
+    seen, todo = set(), parents_of(cfg, uid)
+    while todo:
+        u = todo.pop()
+        if u not in seen:
+            seen.add(u)
+            todo += parents_of(cfg, u)
+    return seen
+
+
+def siblings_of(cfg: dict, uid: int) -> set:
+    return {c for p in parents_of(cfg, uid) for c in children_of(cfg, p)} - {uid}
+
+
+def short_name(m) -> str:
+    """Короткое имя без должностей и фамилии семьи: «HR | Christopher Siberyak | 9» -> «Christopher»."""
+    tokens = re.findall(r"[A-Za-zА-Яа-яЁё]{3,}", getattr(m, "display_name", "") or "")
+    for t in tokens:
+        if t.lower() not in NAME_STOP:
+            return t
+    return tokens[0] if tokens else "Игрок"
+
+
+# ── правила связей (проверяются при отправке предложения и ещё раз при согласии)
+def check_marry(cfg: dict, a: int, b: int) -> Optional[str]:
+    if a == b:
+        return "Выйти замуж за самого себя нельзя, хотя мы ценим уверенность."
+    for u in (a, b):
+        if spouse_of(cfg, u):
+            return f"<@{u}> уже в браке."
+    if b in parents_of(cfg, a) or a in parents_of(cfg, b) or b in siblings_of(cfg, a):
+        return "Это слишком по-семейному: близким родственникам нельзя пожениться."
+    return None
+
+
+def check_adopt(cfg: dict, parent: int, child: int) -> Optional[str]:
+    if parent == child:
+        return "Усыновить самого себя не получится."
+    if spouse_of(cfg, parent) == child:
+        return "Супруга нельзя усыновить."
+    if parent in parents_of(cfg, child):
+        return f"<@{child}> уже ваш приёмный ребёнок."
+    if child in ancestors_of(cfg, parent):
+        return "Нельзя усыновить собственного предка: семейное древо не должно замыкаться в кольцо."
+    if len(parents_of(cfg, child)) >= MAX_PARENTS:
+        return f"У <@{child}> уже двое родителей, больше не положено."
+    return None
+
+
+def check_bestie(cfg: dict, a: int, b: int) -> Optional[str]:
+    if a == b:
+        return "Дружить с самим собой можно, но лучшим другом назначить не получится."
+    for u in (a, b):
+        if bestie_of(cfg, u):
+            return f"У <@{u}> уже есть лучший друг. Сначала нужно расстаться: `/family unbestie`."
+    return None
+
+
+def check_kind(cfg: dict, kind: str, a: int, b: int) -> Optional[str]:
+    return {"marry": check_marry, "adopt": check_adopt, "bestie": check_bestie}[kind](cfg, a, b)
+
+
+def link_apply(cfg: dict, kind: str, a: int, b: int):
+    now = int(time.time())
+    f = fam(cfg)
+    if kind == "marry":
+        f["spouse"][str(a)] = {"with": b, "since": now}
+        f["spouse"][str(b)] = {"with": a, "since": now}
+    elif kind == "bestie":
+        f["bestie"][str(a)] = {"with": b, "since": now}
+        f["bestie"][str(b)] = {"with": a, "since": now}
+    else:
+        f["parents"].setdefault(str(b), []).append(a)
+    bot.store.save()
+
+
+def link_remove(cfg: dict, kind: str, uid: int) -> Optional[int]:
+    """Разрывает брак или дружбу участника, возвращает второго."""
+    f = fam(cfg)
+    rec = f[kind].pop(str(uid), None)
+    if not rec:
+        return None
+    f[kind].pop(str(rec["with"]), None)
+    bot.store.save()
+    return rec["with"]
+
+
+def reset_user(cfg: dict, uid: int):
+    """Стирает все связи участника (для управляющих)."""
+    link_remove(cfg, "spouse", uid)
+    link_remove(cfg, "bestie", uid)
+    f = fam(cfg)
+    f["parents"].pop(str(uid), None)
+    for c in list(f["parents"]):
+        f["parents"][c] = [p for p in f["parents"][c] if p != uid]
+        if not f["parents"][c]:
+            f["parents"].pop(c)
+    for pid in [k for k, p in f["proposals"].items() if uid in (p["from"], p["to"])]:
+        f["proposals"].pop(pid)
+    bot.store.save()
+
+
+def family_gate(i: discord.Interaction, cfg: dict) -> Optional[str]:
+    f = fam(cfg)
+    if not f["enabled"]:
+        return "ℹ️ Семейные команды выключены на этом сервере."
+    if f["channel"] and i.channel_id != f["channel"] and not (is_manager(i.user) or privileged(i.user, cfg)):
+        return f"ℹ️ Семейные команды работают в канале <#{f['channel']}>."
+    return None
+
+
+NOMENTION = discord.AllowedMentions.none()
+
+
+# ── предложения с кнопками «Согласиться / Отказаться / Отозвать»
+def proposal_text(p: dict) -> str:
+    a, b = f"<@{p['from']}>", f"<@{p['to']}>"
+    return {"marry": f"{a} предлагает {b} заключить виртуальный брак. 💞",
+            "adopt": f"{a} хочет усыновить {b}. 🍼",
+            "bestie": f"{a} предлагает {b} стать лучшими друзьями. 🤝"}[p["kind"]]
+
+
+def proposal_embed(p: dict, result: Optional[str] = None, colour: Optional[discord.Colour] = None) -> discord.Embed:
+    emoji, title, col = FAMILY_KINDS[p["kind"]]
+    e = discord.Embed(title=f"{emoji} {title}", colour=colour or col)
+    if result:
+        e.description = f"{proposal_text(p)}\n\n**{result}**"
+    else:
+        e.description = (f"{proposal_text(p)}\n\nОтветить может только <@{p['to']}>. "
+                         f"Предложение действует до <t:{p['expires']}:t> (<t:{p['expires']}:R>).")
+    return e
+
+
+def proposal_view(pid: int) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    v.add_item(FamButton("yes", pid, "Согласиться", discord.ButtonStyle.success, "💚"))
+    v.add_item(FamButton("no", pid, "Отказаться", discord.ButtonStyle.danger, "💔"))
+    v.add_item(FamButton("cancel", pid, "Отозвать", discord.ButtonStyle.secondary, "↩️"))
+    return v
+
+
+class FamButton(discord.ui.DynamicItem[discord.ui.Button], template=r"fam:(?P<act>[a-z]+):(?P<id>\d+)"):
+    def __init__(self, act: str, pid: int, label: str = "Ответить",
+                 style: discord.ButtonStyle = discord.ButtonStyle.secondary, emoji=None):
+        super().__init__(discord.ui.Button(label=label, style=style, emoji=emoji, custom_id=f"fam:{act}:{pid}"))
+        self.act, self.pid = act, pid
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(match["act"], int(match["id"]), item.label or "Ответить", item.style, item.emoji)
+
+    async def callback(self, interaction: discord.Interaction):
+        await handle_family_button(interaction, self.act, self.pid)
+
+
+async def handle_family_button(i: discord.Interaction, act: str, pid: int):
+    cfg = bot.store.cfg(i.guild_id)
+    f = fam(cfg)
+    p = f["proposals"].get(str(pid))
+    if p is None:
+        return await i.response.send_message("ℹ️ Это предложение уже неактуально.", ephemeral=True)
+    if time.time() > p["expires"]:
+        f["proposals"].pop(str(pid), None)
+        bot.store.save()
+        return await i.response.edit_message(embed=proposal_embed(p, "⌛ Время ответа вышло.", discord.Colour.dark_grey()),
+                                             view=None)
+    if act == "cancel":
+        if i.user.id != p["from"]:
+            return await i.response.send_message("🚫 Отозвать предложение может только тот, кто его сделал.", ephemeral=True)
+        f["proposals"].pop(str(pid), None)
+        bot.store.save()
+        return await i.response.edit_message(embed=proposal_embed(p, "↩️ Предложение отозвано.", discord.Colour.dark_grey()),
+                                             view=None, allowed_mentions=NOMENTION)
+    if i.user.id != p["to"]:
+        return await i.response.send_message(f"🚫 Ответить на это предложение может только <@{p['to']}>.", ephemeral=True,
+                                             allowed_mentions=NOMENTION)
+    f["proposals"].pop(str(pid), None)
+    bot.store.save()
+    if act == "no":
+        return await i.response.edit_message(
+            embed=proposal_embed(p, "💔 Предложение отклонено. Бывает, держитесь!", discord.Colour.dark_grey()),
+            view=None, allowed_mentions=NOMENTION)
+    err = check_kind(cfg, p["kind"], p["from"], p["to"])   # за время ожидания всё могло измениться
+    if err:
+        return await i.response.edit_message(embed=proposal_embed(p, f"⚠️ Уже не получится: {err}", discord.Colour.dark_grey()),
+                                             view=None, allowed_mentions=NOMENTION)
+    link_apply(cfg, p["kind"], p["from"], p["to"])
+    done = {"marry": ("💒 Свадьба состоялась! Горько! 🎉", discord.Colour.from_rgb(235, 140, 200)),
+            "adopt": ("🍼 В семье пополнение! Поздравляем! 🎉", discord.Colour.from_rgb(120, 190, 235)),
+            "bestie": ("🤝 Теперь вы лучшие друзья! 🎉", discord.Colour.from_rgb(250, 200, 80))}[p["kind"]]
+    await i.response.edit_message(embed=proposal_embed(p, done[0], done[1]), view=None, allowed_mentions=NOMENTION)
+
+
+async def send_proposal(i: discord.Interaction, kind: str, target: discord.Member):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    if target.bot:
+        return await i.response.send_message("🤖 У ботов нет чувств (проверено), поэтому им предлагать нельзя.", ephemeral=True)
+    if (err := check_kind(cfg, kind, i.user.id, target.id)):
+        return await i.response.send_message(f"⚠️ {err}", ephemeral=True, allowed_mentions=NOMENTION)
+    f = fam(cfg)
+    now = int(time.time())
+    for k in [k for k, p in f["proposals"].items() if p["expires"] < now]:   # заодно убираем протухшие
+        f["proposals"].pop(k)
+    mine = [p for p in f["proposals"].values() if p["from"] == i.user.id]
+    if len(mine) >= MAX_PENDING_OUT:
+        return await i.response.send_message(f"ℹ️ У вас уже {len(mine)} предложения без ответа. Дождитесь ответа или отзовите их.",
+                                             ephemeral=True)
+    if any(p["from"] == i.user.id and p["to"] == target.id and p["kind"] == kind for p in f["proposals"].values()):
+        return await i.response.send_message("ℹ️ Вы уже сделали это предложение, ждём ответа.", ephemeral=True)
+    pid = f["next_pid"]
+    f["next_pid"] += 1
+    p = {"id": pid, "kind": kind, "from": i.user.id, "to": target.id, "created": now, "expires": now + PROPOSAL_TTL,
+         "channel": i.channel_id, "message": None}
+    f["proposals"][str(pid)] = p
+    bot.store.save()
+    await i.response.send_message(content=f"<@{target.id}>", embed=proposal_embed(p), view=proposal_view(pid),
+                                  allowed_mentions=discord.AllowedMentions(users=[target]))
+    try:
+        p["message"] = (await i.original_response()).id
+        bot.store.save()
+    except discord.HTTPException:
+        pass
+
+
+@tasks.loop(minutes=30)
+async def family_watch():
+    """Убирает предложения, на которые не ответили за сутки, и помечает их сообщения."""
+    now = int(time.time())
+    for gid in list(bot.store.data):
+        guild = bot.get_guild(int(gid))
+        if not guild:
+            continue
+        try:
+            cfg = bot.store.cfg(int(gid))
+            f = fam(cfg)
+            for k in [k for k, p in f["proposals"].items() if p["expires"] < now]:
+                p = f["proposals"].pop(k)
+                ch = guild.get_channel(p.get("channel") or 0)
+                if ch is not None and p.get("message"):
+                    try:
+                        await ch.get_partial_message(p["message"]).edit(
+                            embed=proposal_embed(p, "⌛ Время ответа вышло.", discord.Colour.dark_grey()), view=None)
+                    except discord.HTTPException:
+                        pass
+                bot.store.save()
+        except Exception:
+            log.exception("Ошибка проверки семейных предложений (guild %s)", gid)
+
+
+@family_watch.before_loop
+async def _family_wait():
+    await bot.wait_until_ready()
+
+
+# ── совместимость и шипперство
+COMPAT_COMMENTS = [
+    (19, ["Вы как налоги и хорошее настроение: вместе почти не встречаетесь.",
+          "Даже навигатор отказывается строить маршрут к вашему взаимопониманию.",
+          "Скажем так: общаться лучше через посредника и на безопасном расстоянии.",
+          "Вселенная смотрит на вас и тихо вздыхает."]),
+    (39, ["Шансы есть, но их придётся искать с фонариком.",
+          "Иногда вы смотрите в одну сторону. Правда, не одновременно.",
+          "Не враги и не друзья: идеальный нейтралитет Швейцарии.",
+          "С работой над собой и терпением всё может получиться."]),
+    (59, ["Золотая середина: не ссоритесь, но и не горите.",
+          "Стабильное «нормально». Для начала совсем неплохо!",
+          "Вместе вам комфортно, а это уже половина успеха.",
+          "Пока без фейерверков, но искра ещё может появиться."]),
+    (79, ["Вместе у вас получается заметно лучше, чем по отдельности.",
+          "Тут уже пахнет общими планами и общими шутками.",
+          "Вас всё чаще видят рядом. Окружающие уже строят догадки.",
+          "Неплохая командная работа. Пора придумать общее прозвище."]),
+    (94, ["Вас подозрительно часто замечают вместе. Совпадение? Не думаем.",
+          "Между вами явно что-то есть, и это не только общий чат.",
+          "Даже налоги вы, кажется, платите синхронно.",
+          "Искрит так, что соседние каналы просят убавить."]),
+    (100, ["Союз, который не придумаешь даже в сценарии. Свадьбу назначать?",
+           "Идеальная пара: вы заканчиваете друг за друга даже предложения о штрафах.",
+           "Звёзды сошлись, сервера не лагают. Это судьба!",
+           "Бот проверил дважды. Вы созданы друг для друга."]),
+]
+
+
+def compat_scores(cfg: dict, a: int, b: int) -> dict:
+    """Стабильный в течение суток «прогноз»: для пары в один день всегда один и тот же результат."""
+    day = datetime.now(ZoneInfo(cfg["tz"])).strftime("%Y-%m-%d")
+    lo, hi = sorted((a, b))
+    h = hashlib.sha256(f"{lo}:{hi}:{day}".encode()).digest()
+    clamp = lambda v: max(0, min(100, v))
+    pct = 100 if a == b else int.from_bytes(h[:4], "big") % 101
+    return {"pct": pct, "romance": clamp(pct + h[4] % 31 - 15), "friend": clamp(pct + h[5] % 31 - 15),
+            "chaos": h[6] % 101, "pick": h[7]}
+
+
+def compat_comment(pct: int, pick: int) -> str:
+    for limit, pool in COMPAT_COMMENTS:
+        if pct <= limit:
+            return pool[pick % len(pool)]
+    return COMPAT_COMMENTS[-1][1][0]
+
+
+def bar(pct: int, size: int = 20) -> str:
+    filled = round(pct / 100 * size)
+    return "▰" * filled + "▱" * (size - filled)
+
+
+def pct_colour(pct: int) -> discord.Colour:
+    t = pct / 100   # от холодного синего к тёплому розовому
+    return discord.Colour.from_rgb(int(80 + (235 - 80) * t), int(120 + (140 - 120) * t), int(255 + (200 - 255) * t))
+
+
+def relation_note(cfg: dict, a: int, b: int) -> str:
+    if spouse_of(cfg, a) == b:
+        return "💍 Вы уже в браке, так что проверка чисто формальная."
+    if bestie_of(cfg, a) == b:
+        return "🤝 Лучшие друзья по документам."
+    if b in parents_of(cfg, a) or a in parents_of(cfg, b):
+        return "👨‍👧 Вы родственники, поэтому считаем это «семейной» совместимостью."
+    if b in siblings_of(cfg, a):
+        return "👫 Вы братья и сёстры: делить комнату привыкли."
+    return ""
+
+
+def ship_name(n1: str, n2: str) -> str:
+    n1, n2 = n1.strip() or "Игрок", n2.strip() or "Игрок"
+    return (n1[:max(2, (len(n1) + 1) // 2)] + n2[len(n2) // 2:]).capitalize()
+
+
+def compat_embed(guild: discord.Guild, cfg: dict, m1, m2, ship: bool = False) -> discord.Embed:
+    a, b = m1.id, m2.id
+    sc = compat_scores(cfg, a, b)
+    n1, n2 = short_name(m1), short_name(m2)
+    e = discord.Embed(colour=pct_colour(sc["pct"]))
+    e.set_author(name=f"{guild.name.upper()[:40]} {'SHIP' if ship else 'COMPATIBILITY'}")
+    e.description = (f"**{n1} + {n2}**　　**{sc['pct']}%**\n{bar(sc['pct'])}\n"
+                     + (f"💘 Название пары: **{ship_name(n1, n2)}**\n" if ship else "")
+                     + f"«{compat_comment(sc['pct'], sc['pick'])}»")
+    e.add_field(name="💞 Романтика", value=f"{sc['romance']}%\n{bar(sc['romance'], 10)}")
+    e.add_field(name="🤝 Дружба", value=f"{sc['friend']}%\n{bar(sc['friend'], 10)}")
+    e.add_field(name="🎲 Хаос", value=f"{sc['chaos']}%\n{bar(sc['chaos'], 10)}")
+    note = relation_note(cfg, a, b)
+    e.set_footer(text=(note + " · " if note else "") + "Прогноз обновляется каждый день")
+    return e
+
+
+# ── семейное древо и профиль
+def tree_lines(cfg: dict, focus: int, max_lines: int = 30) -> list:
+    top = focus
+    for _ in range(3):   # поднимаемся к самому старшему предку (до трёх поколений вверх)
+        ps = parents_of(cfg, top)
+        if not ps:
+            break
+        top = ps[0]
+    lines, seen = [], set()
+
+    def label(u: int) -> str:
+        sp = spouse_of(cfg, u)
+        s_ = f"<@{u}>" + (f" 💍 <@{sp}>" if sp else "")
+        return f"⭐ **{s_}**" if focus in (u, sp) else s_
+
+    def kids(u: int) -> list:
+        sp = spouse_of(cfg, u)
+        out = []
+        for c in children_of(cfg, u) + (children_of(cfg, sp) if sp else []):
+            if c not in out and c not in seen:
+                out.append(c)
+        return out
+
+    seen.add(top)
+    if spouse_of(cfg, top):
+        seen.add(spouse_of(cfg, top))
+    lines.append(label(top))
+
+    def walk(u: int, prefix: str, depth: int):
+        ks = kids(u)
+        for n, c in enumerate(ks):
+            if len(lines) >= max_lines:
+                return
+            seen.add(c)
+            if spouse_of(cfg, c):
+                seen.add(spouse_of(cfg, c))
+            last = n == len(ks) - 1
+            lines.append(prefix + ("┗ " if last else "┣ ") + label(c))
+            if depth < 4:
+                walk(c, prefix + ("　" if last else "┃ "), depth + 1)
+
+    walk(top, "", 1)
+    if len(lines) >= max_lines:
+        lines.append("…")
+    return lines
+
+
+def has_family(cfg: dict, uid: int) -> bool:
+    return bool(spouse_of(cfg, uid) or parents_of(cfg, uid) or children_of(cfg, uid) or bestie_of(cfg, uid))
+
+
+def days_since(ts: int) -> str:
+    d = max(0, int((time.time() - ts) // 86400))
+    return "сегодня" if d == 0 else f"{d} дн."
+
+
+fm = app_commands.Group(name="family", description="Семейные отношения: брак, усыновление, друзья, совместимость",
+                        guild_only=True)
+
+
+@fm.command(name="marry", description="Предложить виртуальный брак")
+@app_commands.describe(user="Кому предлагаете")
+async def cmd_fm_marry(i: discord.Interaction, user: discord.Member):
+    await send_proposal(i, "marry", user)
+
+
+@fm.command(name="adopt", description="Усыновить участника")
+@app_commands.describe(user="Кого усыновить")
+async def cmd_fm_adopt(i: discord.Interaction, user: discord.Member):
+    await send_proposal(i, "adopt", user)
+
+
+@fm.command(name="bestie", description="Назначить лучшего друга (нужно согласие)")
+@app_commands.describe(user="Кого назначить")
+async def cmd_fm_bestie(i: discord.Interaction, user: discord.Member):
+    await send_proposal(i, "bestie", user)
+
+
+@fm.command(name="divorce", description="Развестись")
+async def cmd_fm_divorce(i: discord.Interaction):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    sp = spouse_of(cfg, i.user.id)
+    if not sp:
+        return await i.response.send_message("ℹ️ Вы не в браке, разводиться не с кем.", ephemeral=True)
+    me = i.user.id
+
+    async def do() -> str:
+        c2 = bot.store.cfg(i.guild_id)
+        other = link_remove(c2, "spouse", me)
+        if other is None:
+            return "ℹ️ Вы уже не в браке."
+        try:
+            await i.channel.send(embed=discord.Embed(
+                title="💔 Развод", description=f"<@{me}> и <@{other}> больше не в браке. Желаем обоим всего хорошего.",
+                colour=discord.Colour.dark_grey()), allowed_mentions=NOMENTION)
+        except (discord.HTTPException, AttributeError):
+            pass
+        return "💔 Вы развелись."
+    await i.response.send_message(f"Развестись с <@{sp}>? Супруга об этом известят публично.",
+                                  view=ConfirmView(i.user.id, do), ephemeral=True, allowed_mentions=NOMENTION)
+
+
+@fm.command(name="unbestie", description="Перестать быть лучшими друзьями")
+async def cmd_fm_unbestie(i: discord.Interaction):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    other = link_remove(cfg, "bestie", i.user.id)
+    if other is None:
+        return await i.response.send_message("ℹ️ У вас нет лучшего друга.", ephemeral=True)
+    await i.response.send_message(f"💔 Вы больше не лучшие друзья с <@{other}>.", ephemeral=True, allowed_mentions=NOMENTION)
+
+
+@fm.command(name="disown", description="Разорвать связь родитель и ребёнок (с вашим родителем или ребёнком)")
+@app_commands.describe(user="Ваш родитель или ваш приёмный ребёнок")
+async def cmd_fm_disown(i: discord.Interaction, user: discord.Member):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    f = fam(cfg)
+    me, other = i.user.id, user.id
+    if other in parents_of(cfg, me):
+        f["parents"][str(me)].remove(other)
+        if not f["parents"][str(me)]:
+            f["parents"].pop(str(me))
+        text = f"Вы ушли из семьи <@{other}>."
+    elif me in parents_of(cfg, other):
+        f["parents"][str(other)].remove(me)
+        if not f["parents"][str(other)]:
+            f["parents"].pop(str(other))
+        text = f"<@{other}> больше не ваш приёмный ребёнок."
+    else:
+        return await i.response.send_message("ℹ️ Между вами нет связи «родитель и ребёнок».", ephemeral=True)
+    bot.store.save()
+    await i.response.send_message(f"💔 {text}", ephemeral=True, allowed_mentions=NOMENTION)
+
+
+@fm.command(name="familytree", description="Посмотреть семейное древо")
+@app_commands.describe(user="Чьё древо показать (по умолчанию — ваше)")
+async def cmd_fm_tree(i: discord.Interaction, user: Optional[discord.Member] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    t = user or i.user
+    if not has_family(cfg, t.id):
+        return await i.response.send_message(
+            f"🌱 У {short_name(t)} пока нет семьи. Начать можно с {cmd_mention('family marry')}, "
+            f"{cmd_mention('family adopt')} или {cmd_mention('family bestie')}.", ephemeral=True)
+    e = discord.Embed(title=f"🌳 Семейное древо: {short_name(t)}", colour=discord.Colour.green())
+    e.description = "\n".join(tree_lines(cfg, t.id))
+    sp = spouse_of(cfg, t.id)
+    extra = []
+    if sp and parents_of(cfg, sp):
+        extra.append("🔗 Родители супруга(и): " + " · ".join(f"<@{p}>" for p in parents_of(cfg, sp)))
+    if bestie_of(cfg, t.id):
+        extra.append(f"🤝 Лучший друг: <@{bestie_of(cfg, t.id)}>")
+    if extra:
+        e.add_field(name="Ещё", value="\n".join(extra), inline=False)
+    e.set_footer(text="⭐ — тот, чьё древо смотрим")
+    await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
+
+
+@fm.command(name="profile", description="Семейная карточка участника")
+@app_commands.describe(user="Чью карточку показать (по умолчанию — вашу)")
+async def cmd_fm_profile(i: discord.Interaction, user: Optional[discord.Member] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    t = user or i.user
+    f = fam(cfg)
+    e = discord.Embed(title=f"👪 {short_name(t)}", colour=discord.Colour.from_rgb(235, 140, 200))
+    e.set_thumbnail(url=t.display_avatar.url)
+    sp = spouse_of(cfg, t.id)
+    e.add_field(name="💍 Семейное положение",
+                value=(f"В браке с <@{sp}>\nВместе: {days_since(f['spouse'][str(t.id)]['since'])}" if sp else "Свободен(на)"))
+    b_ = bestie_of(cfg, t.id)
+    e.add_field(name="🤝 Лучший друг",
+                value=(f"<@{b_}>\nВместе: {days_since(f['bestie'][str(t.id)]['since'])}" if b_ else "Пока нет"))
+    ps, ks, sb = parents_of(cfg, t.id), children_of(cfg, t.id), sorted(siblings_of(cfg, t.id))
+    e.add_field(name="👨‍👧 Родители", value=" ".join(f"<@{p}>" for p in ps) or "Нет", inline=False)
+    e.add_field(name="🧒 Дети", value=(" ".join(f"<@{k}>" for k in ks[:10]) + (f" и ещё {len(ks) - 10}" if len(ks) > 10 else "")) or "Нет")
+    e.add_field(name="👫 Братья и сёстры", value=" ".join(f"<@{k}>" for k in sb[:10]) or "Нет")
+    e.set_footer(text="Семейное древо: /family familytree")
+    await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
+
+
+@fm.command(name="compatibility", description="Проверить совместимость с участником")
+@app_commands.describe(user="С кем проверить", user2="Кого поставить рядом с ним (по умолчанию — вы)")
+async def cmd_fm_compat(i: discord.Interaction, user: discord.Member, user2: Optional[discord.Member] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    await i.response.send_message(embed=compat_embed(i.guild, cfg, user2 or i.user, user), allowed_mentions=NOMENTION)
+
+
+@fm.command(name="ship", description="Создать шуточный шип из двух участников")
+@app_commands.describe(user1="Первый участник", user2="Второй участник")
+async def cmd_fm_ship(i: discord.Interaction, user1: discord.Member, user2: discord.Member):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := family_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    await i.response.send_message(embed=compat_embed(i.guild, cfg, user1, user2, ship=True), allowed_mentions=NOMENTION)
+
+
+@fm.command(name="settings", description="Настройки семейных команд: включить и ограничить каналом (для управляющих)")
+@app_commands.describe(enabled="Включить или выключить семейные команды на сервере",
+                       channel="Разрешить команды только в этом канале", anywhere="Снять ограничение по каналу")
+async def cmd_fm_settings(i: discord.Interaction, enabled: Optional[bool] = None,
+                          channel: Optional[discord.TextChannel] = None, anywhere: bool = False):
+    cfg = bot.store.cfg(i.guild_id)
+    f = fam(cfg)
+    if enabled is None and channel is None and not anywhere:
+        return await i.response.send_message(
+            f"**Семейные команды:** {'включены' if f['enabled'] else 'выключены'}\n"
+            f"**Канал:** {'<#%d>' % f['channel'] if f['channel'] else 'любой'}\n"
+            f"**Пар в браке:** {len(f['spouse']) // 2} · **лучших друзей:** {len(f['bestie']) // 2} · "
+            f"**ожидающих предложений:** {len(f['proposals'])}", ephemeral=True)
+    ok, text = ann_decision(i.user, cfg, "family_settings")
+    if not ok:
+        return await i.response.send_message(text, ephemeral=True)
+    if enabled is not None:
+        f["enabled"] = enabled
+    if channel is not None:
+        f["channel"] = channel.id
+    if anywhere:
+        f["channel"] = None
+    bot.store.save()
+    await audit(i.guild, cfg, i.user.id, "settings", "Изменены настройки семейных команд (`/family settings`)",
+                is_creator(i.user) and not ann_decision(i.user, cfg, "family_settings", False)[0])
+    await i.response.send_message("✅ Настройки сохранены. Посмотреть: `/family settings` без параметров.", ephemeral=True)
+
+
+@fm.command(name="reset", description="Стереть все семейные связи участника (для управляющих)")
+@app_commands.describe(user="Чьи связи стереть")
+async def cmd_fm_reset(i: discord.Interaction, user: discord.Member):
+    cfg = bot.store.cfg(i.guild_id)
+    ok, text = ann_decision(i.user, cfg, "family_settings")
+    if not ok:
+        return await i.response.send_message(text, ephemeral=True)
+    reset_user(cfg, user.id)
+    await audit(i.guild, cfg, i.user.id, "settings", f"Сброшены семейные связи участника {user.mention}",
+                is_creator(i.user) and not ann_decision(i.user, cfg, "family_settings", False)[0])
+    await i.response.send_message(f"✅ Семейные связи {user.mention} стёрты: брак, дружба, родители и дети, предложения.",
+                                  ephemeral=True, allowed_mentions=NOMENTION)
 
 
 if __name__ == "__main__":
