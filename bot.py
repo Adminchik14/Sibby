@@ -1340,93 +1340,41 @@ async def cmd_panel(i: discord.Interaction, channel: Optional[discord.TextChanne
     await i.response.send_message(f"✅ Панель опубликована в {ch.mention}", ephemeral=True)
 
 
-@ann.command(name="resync", description="Обновить команды на выбранном сервере")
-@app_commands.describe(
-    server="Сервер для синхронизации (если не выбран — текущий)",
-    clear_global="Удалить глобальные копии команд (затронет все серверы)"
-)
-async def cmd_resync(
-    i: discord.Interaction,
-    server: Optional[str] = None,
-    clear_global: bool = False
-):
+@ann.command(name="resync", description="Диагностика: обновить команды бота на этом сервере и показать, что зарегистрировано")
+@app_commands.describe(clear_global="Удалить глобальные копии команд (нужно, если команды показываются дважды)")
+async def cmd_resync(i: discord.Interaction, clear_global: bool = False):
     await i.response.defer(ephemeral=True)
-
-    target = i.guild
-    if server:
-        try:
-            target_id = int(server)
-        except (TypeError, ValueError):
-            return await i.followup.send("❌ Не удалось определить выбранный сервер.", ephemeral=True)
-
-        target = bot.get_guild(target_id)
-        if target is None:
-            return await i.followup.send(
-                "❌ Бот не найден на выбранном сервере или сервер недоступен.",
-                ephemeral=True
-            )
-        if target.id != i.guild_id and not is_creator(i.user):
-            return await i.followup.send(
-                "🚫 Синхронизировать команды на другом сервере может только создатель бота.",
-                ephemeral=True
-            )
 
     def describe(cmds) -> str:
         parts = []
         for c in cmds:
             subs = [o.name for o in getattr(c, "options", []) if isinstance(o, app_commands.AppCommandGroup)]
             parts.append(f"/{c.name}" + (f" ({len(subs)}: {', '.join(subs)})" if subs else ""))
-        return "\\n".join(parts) or "—"
+        return "\n".join(parts) or "—"
 
-    lines = [
-        f"Версия бота: **{BOT_VERSION}**",
-        f"Сервер: **{target.name}** (`{target.id}`)"
-    ]
+    lines = [f"Версия бота: **{BOT_VERSION}**"]
     try:
-        bot.tree.copy_global_to(guild=target)
-        synced = await bot.tree.sync(guild=target)
+        bot.tree.copy_global_to(guild=i.guild)
+        synced = await bot.tree.sync(guild=i.guild)
         bot.cmd_ids.update({c.name: c.id for c in synced})
-        lines.append(f"✅ Команды обновлены на сервере **{target.name}**:\\n{describe(synced)}")
+        lines.append(f"✅ Команды на этом сервере обновлены:\n{describe(synced)}")
     except discord.HTTPException as e:
-        lines.append(
-            f"❌ Не удалось обновить команды на сервере: {e}\\n"
-            "Проверь scope `applications.commands` и доступ приложения к серверу."
-        )
-
+        lines.append(f"❌ Не удалось обновить команды на сервере: {e}\n"
+                     "Скорее всего, бот приглашён без scope `applications.commands`. Пригласите его заново (раздел 3 README).")
     try:
         glob = await bot.tree.fetch_commands()
         lines.append(f"Глобальные команды: {', '.join('/' + c.name for c in glob) or 'нет'}")
     except discord.HTTPException as e:
         lines.append(f"Не удалось получить глобальные команды: {e}")
-
     if clear_global:
         try:
             await bot.http.bulk_upsert_global_commands(bot.application_id, [])
-            lines.append(
-                "🧹 Глобальные команды удалены. Это затронет все серверы; "
-                "для их восстановления потребуется выполнить `/ann resync` на каждом сервере."
-            )
+            lines.append("🧹 Глобальные команды удалены. На других серверах команды пропадут до их `/ann resync`.")
         except discord.HTTPException as e:
             lines.append(f"❌ Не удалось удалить глобальные команды: {e}")
     else:
-        lines.append("Глобальные команды не изменялись.")
-
-    await i.followup.send("\\n\\n".join(lines)[:2000], ephemeral=True)
-
-
-@cmd_resync.autocomplete("server")
-async def resync_server_autocomplete(
-    i: discord.Interaction,
-    current: str
-) -> list[app_commands.Choice[str]]:
-    guilds = sorted(bot.guilds, key=lambda g: (g.id != i.guild_id, g.name.casefold()))
-    needle = current.casefold().strip()
-    choices = [
-        app_commands.Choice(name=f"{g.name} ({g.id})"[:100], value=str(g.id))
-        for g in guilds
-        if needle in g.name.casefold() or needle in str(g.id)
-    ]
-    return choices[:25]
+        lines.append("Если команды теперь показываются дважды, выполните `/ann resync clear_global:True`.")
+    await i.followup.send("\n\n".join(lines)[:2000], ephemeral=True)
 
 
 # ───────────────────────────── списки составов (/roster) ─────────────────────────────
