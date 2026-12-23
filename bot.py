@@ -36,7 +36,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "12.0"
+BOT_VERSION = "13.0"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -596,12 +596,14 @@ class AnnounceBot(discord.Client):
         self.tree.add_command(fn)
         self.tree.add_command(cl)
         self.tree.add_command(fm)
-        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton)   # кнопки штрафов работают и после перезапуска бота
+        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton)   # кнопки штрафов работают и после перезапуска бота
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
         log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
                  ", ".join(c.name for c in fz.commands), ", ".join(c.name for c in cg.commands),
                  ", ".join(c.name for c in au.commands), ", ".join(c.name for c in fn.commands), ", ".join(c.name for c in cl.commands), ", ".join(c.name for c in fm.commands))
+        for line in help_integrity():   # справка должна знать обо всех командах
+            log.warning("Справка /help: %s", line)
         if not SYNC_GUILDS:
             try:
                 synced = await self.tree.sync()
@@ -1330,7 +1332,8 @@ async def cmd_panel(i: discord.Interaction, channel: Optional[discord.TextChanne
         title="🎛 Панель досрочной отправки",
         description=("📋 **Отправить сбор информации** — создаёт сообщение для внесения списков.\n"
                      "📣 **Отправить объявление** — публикует объявление прямо сейчас (с подтверждением).\n"
-                     "💸 **Мои штрафы** — ваш профиль штрафов (виден только вам, доступен всем).\n\n"
+                     "💸 **Мои штрафы** — ваш профиль штрафов (виден только вам, доступен всем).\n"
+                     "📖 Справка по всем командам: `/help`.\n\n"
                      "Кнопки отправки работают только у тех, кому выдан доступ."),
         colour=discord.Colour.blurple())
     try:
@@ -4806,6 +4809,392 @@ async def cmd_fm_reset(i: discord.Interaction, user: discord.Member):
                 is_creator(i.user) and not ann_decision(i.user, cfg, "family_settings", False)[0])
     await i.response.send_message(f"✅ Семейные связи {user.mention} стёрты: брак, дружба, родители и дети, предложения.",
                                   ephemeral=True, allowed_mentions=NOMENTION)
+
+
+# ───────────────────────────── справка (/help) ─────────────────────────────
+# Названия, описания и параметры команд берутся прямо из зарегистрированных команд, поэтому справка не устаревает.
+# Здесь хранятся только категории, назначение, примеры и «кто может». При запуске бот предупреждает в логе,
+# если появилась команда, которой нет в справке (help_integrity).
+HELP_CATEGORIES = {   # ключ: (значок, название, коротко, цвет)
+    "overview": ("📖", "Обзор", "Все категории и быстрый старт", discord.Colour.blurple()),
+    "announce": ("📣", "Объявления и сбор данных", "Расписание, оформление, сбор списков, досрочная отправка, панель",
+                 discord.Colour.from_rgb(235, 110, 90)),
+    "access": ("🔐", "Доступ к действиям", "Кто может вносить, фиксировать и отправлять", discord.Colour.from_rgb(240, 190, 60)),
+    "roster": ("📚", "Списки составов", "Именованные списки с секциями, публикация в канал", discord.Colour.from_rgb(240, 200, 70)),
+    "freeze": ("❄️", "Заморозка", "Запрет изменений для всех, кроме исключений", discord.Colour.from_rgb(120, 200, 245)),
+    "fines": ("💸", "Штрафы", "Выписывание, оплата, обжалование, очередь, статистика", discord.Colour.from_rgb(230, 80, 80)),
+    "audit": ("📒", "Журнал", "Кто, когда и что менял", discord.Colour.from_rgb(150, 150, 165)),
+    "cleanup": ("🧹", "Очистка хранилища", "Журнал, штрафы, кэши, автоочистка", discord.Colour.from_rgb(120, 200, 150)),
+    "family": ("👪", "Семейные отношения", "Брак, кольца, подарки, усыновление, совместимость", discord.Colour.from_rgb(235, 140, 200)),
+    "creator": ("👑", "Команды создателя", "Серверы, иммунитет, команда разработчиков, статус бота", discord.Colour.from_rgb(180, 120, 240)),
+}
+
+_ANN = lambda u, c, name="settings": ann_decision(u, c, name)[0]
+HELP_WHO = {   # ключ: (кому доступно словами, проверка «доступно ли вам сейчас» или None, если зависит от условий)
+    "all": ("всем участникам", lambda u, c: True),
+    "manager": ("управляющим (право «Управление сервером»), владельцу и создателю; при заморозке — «контролёрам»", lambda u, c: _ANN(u, c)),
+    "manager_read": ("управляющим, владельцу и создателю (работает и при заморозке)", lambda u, c: _ANN(u, c, "status")),
+    "send_collect": ("тем, кому выдан доступ «Досрочная отправка сбора» (и администраторам)", lambda u, c: has_access(u, c, "send_collect")),
+    "send_announce": ("тем, кому выдан доступ «Досрочная отправка объявления» (и администраторам)", lambda u, c: has_access(u, c, "send_announce")),
+    "roster_manage": ("управляющим; при заморозке — указанным в `/roster manage_access`", lambda u, c: can_manage_rosters(u, c)),
+    "roster_view": ("тем, у кого есть доступ к списку (`/roster access`)", None),
+    "roster_edit": ("тем, кому выдан доступ «вносить и менять» к списку", None),
+    "roster_publish": ("тем, кому выдан доступ «публиковать» к списку", None),
+    "freeze_on": ("администраторам и тем, кто может снимать заморозку", lambda u, c: u.guild_permissions.administrator or is_freeze_controller(u, c)),
+    "controller": ("создателю, владельцу (с иммунитетом) и «контролёрам»", lambda u, c: is_freeze_controller(u, c)),
+    "controller_admin": ("им же; вне заморозки ещё и администраторам",
+                         lambda u, c: is_freeze_controller(u, c) or (not frozen(c) and u.guild_permissions.administrator)),
+    "viewer": ("управляющим, «контролёрам», владельцу и создателю",
+               lambda u, c: is_manager(u) or is_freeze_controller(u, c) or is_creator(u)),
+    "fines_issue": ("выписывающим штрафы (`/fines access`)", lambda u, c: fines_ok(u, c, "issue")),
+    "fines_review": ("рассматривающим штрафы (`/fines access`)", lambda u, c: fines_ok(u, c, "review")),
+    "fines_staff": ("выписывающим и рассматривающим", lambda u, c: fines_ok(u, c, "issue") or fines_ok(u, c, "review")),
+    "fines_edit": ("рассматривающим; выписавшему — только свой штраф на рассмотрении", None),
+    "fines_owner": ("владельцу штрафа", None),
+    "fines_settings": ("управляющим (без параметров показывает настройки всем)", lambda u, c: _ANN(u, c, "fines_settings")),
+    "cleanup_settings": ("управляющим; при заморозке — «контролёрам»", lambda u, c: _ANN(u, c, "cleanup")),
+    "family_settings": ("управляющим (без параметров показывает настройки всем)", lambda u, c: _ANN(u, c, "family_settings")),
+    "creator": ("создателю бота и его команде", lambda u, c: is_creator(u)),
+    "primary": ("только основному создателю бота", lambda u, c: is_primary(u)),
+}
+
+HELP_COMMANDS = {   # категория -> [(команда, когда пригодится, пример, кто)]
+    "overview": [
+        ('help', 'Когда не помните, какие команды есть и что они делают.',
+         '/help category:Заморозка', 'all'),
+    ],
+    "announce": [
+        ('ann channels', 'Первый шаг настройки: без каналов бот не знает, куда писать.',
+         '/ann channels announce:#объявления collect:#сбор-данных', 'manager'),
+        ('ann schedule', 'Когда меняется время объявления или сбор нужно присылать раньше или позже.',
+         '/ann schedule day:Воскресенье time:18:00 lead:30', 'manager'),
+        ('ann timezone', 'Если объявления приходят не вовремя из-за неверного часового пояса.',
+         '/ann timezone', 'manager'),
+        ('ann embed', 'Когда хотите поменять внешний вид объявления: заголовок, цвет, картинку.',
+         '/ann embed', 'manager'),
+        ('ann rules', 'Когда меняются условия предупреждений или правил штрафов.',
+         '/ann rules', 'manager'),
+        ('ann ping_role', 'Чтобы объявление заметила вся нужная роль, а не только упомянутые в списках.',
+         '/ann ping_role role:@Участники enabled:True', 'manager'),
+        ('ann fallback', 'Чтобы в объявлении не оставалось пустых полей, если списки не успели внести.',
+         '/ann fallback field:Предупреждение #1 text:Список не предоставлен', 'manager'),
+        ('ann use_unfixed', 'Если часто забывают нажать «Зафиксировать», а данные всё равно нужны в объявлении.',
+         '/ann use_unfixed enabled:True', 'manager'),
+        ('ann collect_ping', 'Чтобы ответственные сразу узнавали, что пора вносить данные.',
+         '/ann collect_ping enabled:True', 'manager'),
+        ('ann preview', 'Перед отправкой: проверить текст и оформление без публикации.',
+         '/ann preview', 'manager_read'),
+        ('ann send_collect', 'Когда сбор нужно запустить раньше расписания, например для проверки.',
+         '/ann send_collect force:False', 'send_collect'),
+        ('ann send_announce', 'Когда объявление срочно нужно отправить до назначенного времени.',
+         '/ann send_announce', 'send_announce'),
+        ('ann panel', 'Если у людей нет права «Управление сервером», а отправлять досрочно им нужно.',
+         '/ann panel channel:#управление', 'manager'),
+        ('ann status', 'Быстро проверить, всё ли настроено: расписание, права, заморозка, штрафы.',
+         '/ann status', 'manager_read'),
+        ('ann resync', 'Если новые команды не появились в списке Discord.',
+         '/ann resync clear_global:False', 'manager_read'),
+    ],
+    "access": [
+        ('ann access_fill_warn1', 'Назначьте тех, кто ведёт список «Предупреждение #1»: роль или конкретных людей.',
+         '/ann access_fill_warn1 target:@Заместители enabled:True', 'manager'),
+        ('ann access_fill_warn2', 'Назначьте тех, кто ведёт список «Предупреждение #2».',
+         '/ann access_fill_warn2 target:@Заместители', 'manager'),
+        ('ann access_fill_nopromo', 'Назначьте тех, кто ведёт список «Без повышения».',
+         '/ann access_fill_nopromo target:@Иван', 'manager'),
+        ('ann access_lock', 'Чтобы фиксировать итог могли только доверенные люди.',
+         '/ann access_lock target:@Заместители', 'manager'),
+        ('ann access_unlock', 'Чтобы поправить уже зафиксированные списки могли только избранные.',
+         '/ann access_unlock target:@Куратор', 'manager'),
+        ('ann access_send_collect', 'Чтобы запускать сбор досрочно могли не только администраторы.',
+         '/ann access_send_collect target:@Куратор', 'manager'),
+        ('ann access_send_announce', 'Чтобы отправлять объявление досрочно могли не только администраторы.',
+         '/ann access_send_announce target:@Куратор', 'manager'),
+        ('ann access_clear', 'Когда нужно одним действием убрать всех из списка доступа действия.',
+         '/ann access_clear action:Фиксация списков', 'manager'),
+    ],
+    "roster": [
+        ('roster create', 'Когда нужен новый состав: отдел, команда, резерв.',
+         '/roster create name:Состав Крайма', 'roster_manage'),
+        ('roster delete', 'Когда список больше не нужен: бот уберёт и его сообщение в канале.',
+         '/roster delete roster:Состав Крайма', 'roster_manage'),
+        ('roster list', 'Посмотреть все списки, к которым у вас есть доступ.',
+         '/roster list', 'roster_view'),
+        ('roster info', 'Узнать, кто управляет списком и опубликован ли он.',
+         '/roster info roster:Состав Крайма', 'roster_view'),
+        ('roster preview', 'Проверить, как список выглядит, до публикации.',
+         '/roster preview roster:Состав Крайма', 'roster_view'),
+        ('roster style', 'Когда нужно задать заголовок, цвет и тексты вокруг списка.',
+         '/roster style roster:Состав Крайма', 'roster_manage'),
+        ('roster access', 'Чтобы доверить конкретный список конкретным людям: вносить и публиковать.',
+         '/roster access roster:Состав Крайма action:Публиковать target:@Куратор', 'roster_manage'),
+        ('roster manage_access', 'Чтобы во время заморозки списками могли управлять не только создатель и владелец.',
+         '/roster manage_access target:@Куратор', 'roster_manage'),
+        ('roster section_add', 'Разбить список на блоки: руководство, основной состав, резерв.',
+         '/roster section_add roster:Состав Крайма title:Руководство', 'roster_edit'),
+        ('roster section_rename', 'Когда блок нужно назвать иначе.',
+         '/roster section_rename roster:Состав Крайма section:Руководство new_title:Ответственные', 'roster_edit'),
+        ('roster section_remove', 'Когда блок больше не нужен.',
+         '/roster section_remove roster:Состав Крайма section:Резерв force:True', 'roster_edit'),
+        ('roster add', 'Добавить человека в состав с должностью, рангом и пометкой.',
+         '/roster add roster:Состав Крайма section:Руководство user:@Иван prefix:Куратор rank:8 note:Recrut', 'roster_edit'),
+        ('roster edit', 'При повышении, переводе в другую секцию или смене пометки.',
+         '/roster edit roster:Состав Крайма user:@Иван rank:9 section:Руководство', 'roster_edit'),
+        ('roster remove', 'Когда участник покинул состав.',
+         '/roster remove roster:Состав Крайма user:@Иван', 'roster_edit'),
+        ('roster publish', 'Один раз отправьте список в канал: дальше он обновляется сам при любых изменениях.',
+         '/roster publish roster:Состав Крайма channel:#состав', 'roster_publish'),
+        ('roster unpublish', 'Если список нужно временно скрыть, не удаляя данные.',
+         '/roster unpublish roster:Состав Крайма', 'roster_publish'),
+    ],
+    "freeze": [
+        ('freeze on', 'Когда нужно временно запретить любые правки, например на время проверки.',
+         '/freeze on reason:Проверка состава duration:2d', 'freeze_on'),
+        ('freeze off', 'Когда проверка закончена и работу нужно вернуть в обычный режим.',
+         '/freeze off', 'controller'),
+        ('freeze control', 'Чтобы доверенные люди могли снимать заморозку и менять настройки во время неё.',
+         '/freeze control target:@Старшие enabled:True', 'controller_admin'),
+        ('freeze status', 'Проверить, активна ли заморозка и у кого остались права.',
+         '/freeze status', 'viewer'),
+    ],
+    "fines": [
+        ('fines profile', 'Узнать свои штрафы, оплатить или обжаловать; уполномоченным — проверить чужие.',
+         '/fines profile user:@Иван', 'all'),
+        ('fines queue', 'Единое место, где уполномоченные находят всё, что ждёт их решения.',
+         '/fines queue', 'fines_review'),
+        ('fines issue', 'Когда участник нарушил правила и нужно оформить штраф.',
+         '/fines issue user:@Иван amount:5000 reason:Не оплатил налог days:3', 'fines_issue'),
+        ('fines pay', 'Если удобнее приложить файл командой, чем окном в профиле.',
+         '/fines pay number:12 proof:(скриншот) comment:Оплатил в 12:00', 'fines_owner'),
+        ('fines edit', 'Когда в штрафе ошибка в сумме или в причине.',
+         '/fines edit number:12 amount:4000', 'fines_edit'),
+        ('fines cancel', 'Когда штраф выписан по ошибке.',
+         '/fines cancel number:12 reason:Ошибка', 'fines_edit'),
+        ('fines list', 'Найти штрафы по статусу или участнику, например все просроченные.',
+         '/fines list status:Просроченные', 'fines_staff'),
+        ('fines stats', 'Оценить общую картину: сколько выписано, оплачено и кто должен.',
+         '/fines stats period:30 дней', 'fines_staff'),
+        ('fines notify', 'Если хотите получать (или не получать) сообщения о своих штрафах в личку.',
+         '/fines notify enabled:True', 'all'),
+        ('fines channel', 'Чтобы заявки на оплату и обжалование попадали в нужный канал.',
+         '/fines channel channel:#штрафы-заявки', 'fines_settings'),
+        ('fines access', 'Чтобы назначить тех, кто выписывает штрафы и рассматривает заявки.',
+         '/fines access action:Выписывать штрафы target:@Куратор', 'fines_settings'),
+        ('fines settings', 'Тонкая настройка: валюта, срок оплаты, уведомления, видимость причин.',
+         '/fines settings currency:$ due_days:3 self_review:True', 'fines_settings'),
+    ],
+    "audit": [
+        ('audit channel', 'Чтобы важные события дублировались в отдельный канал.',
+         '/audit channel channel:#журнал', 'manager'),
+        ('audit recent', 'Разобраться, кто и когда менял права, настройки и данные.',
+         '/audit recent count:20 kind:Заморозка', 'viewer'),
+    ],
+    "cleanup": [
+        ('cleanup status', 'Узнать, много ли места занимают данные и пора ли чистить.',
+         '/cleanup status', 'viewer'),
+        ('cleanup now', 'Когда нужно освободить место сразу или стереть записи за период.',
+         '/cleanup now target:Журнал действий older_than_days:30', 'cleanup_settings'),
+        ('cleanup auto', 'Чтобы журнал и старые штрафы чистились сами, без напоминаний.',
+         '/cleanup auto target:Журнал действий frequency:Раз в неделю keep_days:30', 'cleanup_settings'),
+        ('cleanup servers', 'Когда бота убрали с серверов, а их данные остались в файле.',
+         '/cleanup servers', 'creator'),
+        ('cleanup files', 'Когда на хостинге мало места из-за кэшей.',
+         '/cleanup files', 'creator'),
+    ],
+    "family": [
+        ('family marry', 'Для шутки, праздника или настоящей игровой свадьбы.',
+         '/family marry user:@Александр ring:Бриллиантовое', 'all'),
+        ('family adopt', 'Чтобы собрать семью: «родитель» и «ребёнок».',
+         '/family adopt user:@Ангел', 'all'),
+        ('family bestie', 'Чтобы закрепить дружбу: лучший друг один на человека.',
+         '/family bestie user:@Никита', 'all'),
+        ('family divorce', 'Если брак пора закончить.',
+         '/family divorce', 'all'),
+        ('family unbestie', 'Если дружба закончилась.',
+         '/family unbestie', 'all'),
+        ('family disown', 'Чтобы убрать связь «родитель и ребёнок».',
+         '/family disown user:@Ангел', 'all'),
+        ('family familytree', 'Показать всю семью одним взглядом.',
+         '/family familytree user:@Ангел', 'all'),
+        ('family profile', 'Посмотреть семейную карточку человека.',
+         '/family profile user:@Александр', 'all'),
+        ('family compatibility', 'Для развлечения: насколько вы подходите друг другу сегодня.',
+         '/family compatibility user:@Александр', 'all'),
+        ('family ship', 'Придумать и оценить пару из двух участников.',
+         '/family ship user1:@Никита user2:@Александр', 'all'),
+        ('family ring', 'Обновить кольцо к годовщине или заказать гравировку.',
+         '/family ring style:Платиновое engraving:Навсегда', 'all'),
+        ('family gift', 'Порадовать участника, особенно в праздник.',
+         '/family gift user:@Иван item:Роза message:С праздником!', 'all'),
+        ('family gifts', 'Посмотреть, что человеку дарили.',
+         '/family gifts user:@Иван', 'all'),
+        ('family settings', 'Если семейные команды должны работать только в одном канале.',
+         '/family settings channel:#флуд gift_limit:5', 'family_settings'),
+        ('family reset', 'Если человек ушёл или связи нужно очистить.',
+         '/family reset user:@Иван', 'family_settings'),
+    ],
+    "creator": [
+        ('creator owner_immunity', 'Если владельцу сервера нужно подчиняться тем же правилам, что и остальным.',
+         '/creator owner_immunity enabled:False server_id:123456789', 'creator'),
+        ('creator team_mode', 'Когда нужно оставить безграничные права только основному создателю.',
+         '/creator team_mode enabled:True', 'primary'),
+        ('creator servers', 'Обзор всех серверов, где работает бот.',
+         '/creator servers', 'creator'),
+        ('creator unfreeze', 'Аварийно снять заморозку на сервере.',
+         '/creator unfreeze server_id:123456789', 'creator'),
+        ('creator info', 'Проверить, какая версия запущена и жив ли бот.',
+         '/creator info', 'creator'),
+        ('creator presence_set', 'Показать в профиле бота, чем он «занимается».',
+         '/creator presence_set type:Смотрит text:{next} · сбор: {collect}', 'creator'),
+        ('creator presence_add', 'Чтобы статус менялся и показывал разное.',
+         '/creator presence_add text:Штрафов в работе: {fines_open}', 'creator'),
+        ('creator presence_remove', 'Убрать лишний текст из чередования, не трогая остальные.',
+         '/creator presence_remove index:2', 'creator'),
+        ('creator presence_clear', 'Убрать активность полностью.',
+         '/creator presence_clear', 'creator'),
+        ('creator presence_status', 'Показать бота в сети, неактивным или скрытым.',
+         '/creator presence_status status:Не беспокоить', 'creator'),
+        ('creator presence_interval', 'Ускорить или замедлить смену текстов.',
+         '/creator presence_interval seconds:60', 'creator'),
+        ('creator presence_show', 'Проверить, что сейчас показывается и какие тексты в очереди.',
+         '/creator presence_show', 'creator'),
+        ('creator presence_vars', 'Узнать, какие значения можно подставлять в текст статуса.',
+         '/creator presence_vars', 'creator'),
+    ],
+}
+HELP_PAGE = 4
+HELP_QUICKSTART = [
+    "`/ann channels` — задайте каналы объявлений и сбора",
+    "`/ann schedule` и `/ann timezone` — день, время и часовой пояс",
+    "`/ann access_…` — кто вносит списки, фиксирует и отправляет досрочно",
+    "`/ann preview` — проверьте объявление, затем `/ann status` — общая картина",
+]
+
+
+def live_command(path: str):
+    """Зарегистрированная команда по пути вида «fines issue» или None."""
+    parts = path.split()
+    cmd = bot.tree.get_command(parts[0])
+    for part in parts[1:]:
+        cmd = cmd.get_command(part) if isinstance(cmd, app_commands.Group) else None
+    return cmd
+
+
+def live_paths() -> list:
+    out = []
+    for c in bot.tree.get_commands():
+        if isinstance(c, app_commands.Group):
+            out += [f"{c.name} {sub.name}" for sub in c.commands]
+        else:
+            out.append(c.name)
+    return out
+
+
+def help_integrity() -> list:
+    """Расхождения между справкой и командами: чего нет в справке и что в справке устарело."""
+    docs = {path for cmds in HELP_COMMANDS.values() for path, *_ in cmds}
+    live = set(live_paths())
+    msgs = [f"нет в справке: /{p}" for p in sorted(live - docs)]
+    msgs += [f"в справке есть, а команды нет: /{p}" for p in sorted(docs - live)]
+    bad = [k for cmds in HELP_COMMANDS.values() for _, _, _, k in cmds if k not in HELP_WHO]
+    msgs += [f"неизвестный ключ доступа: {k}" for k in sorted(set(bad))]
+    return msgs
+
+
+def build_help(user: discord.Member, cfg: dict, cat: str, page: int = 0):
+    emoji, title, summary, colour = HELP_CATEGORIES[cat]
+    view = discord.ui.View(timeout=600)
+    view.add_item(HelpSelect(cat))
+    if cat == "overview":
+        e = discord.Embed(title="📖 Справка по командам бота", colour=colour,
+                          description="Выберите категорию в списке ниже или вызовите `/help category:…`.")
+        lines = []
+        for key, (em, name, short, _) in HELP_CATEGORIES.items():
+            if key != "overview":
+                lines.append(f"{em} **{name}** — {short} · команд: {len(HELP_COMMANDS[key])}")
+        e.add_field(name="Категории", value="\n".join(lines)[:1024], inline=False)
+        e.add_field(name="🚀 Быстрый старт", value="\n".join(HELP_QUICKSTART), inline=False)
+        e.add_field(name="💡 Как читать справку",
+                    value="`параметр*` — обязательный параметр, остальные необязательны.\n"
+                          "✅ — команда доступна вам сейчас, 🔒 — нет (например, из-за заморозки или нехватки прав).\n"
+                          "Команды без отметки зависят от доступа к конкретному списку или штрафу.", inline=False)
+        e.set_footer(text="Полная инструкция — README в репозитории бота")
+        return e, view
+    cmds = HELP_COMMANDS[cat]
+    pages = max(1, math.ceil(len(cmds) / HELP_PAGE))
+    page = max(0, min(page, pages - 1))
+    e = discord.Embed(title=f"{emoji} {title}", colour=colour,
+                      description=f"{summary}\nКоманд в категории: **{len(cmds)}**")
+    for path, purpose, example, who in cmds[page * HELP_PAGE:(page + 1) * HELP_PAGE]:
+        live = live_command(path)
+        desc = live.description if live else "—"
+        params = ", ".join(f"`{p.display_name}`{'*' if p.required else ''}" for p in live.parameters) if live else ""
+        label, check = HELP_WHO[who]
+        badge = ""
+        if check is not None and who != "all":
+            badge = " · ✅ доступно вам" if check(user, cfg) else " · 🔒 сейчас недоступно вам"
+        e.add_field(
+            name=f"/{path}",
+            value=(f"**{desc}**\n🎯 Когда пригодится: {purpose}\n🧩 Параметры: {params or 'нет'}\n"
+                   f"💡 `{example}`\n👤 Кому: {label}{badge}")[:1024],
+            inline=False)
+    e.set_footer(text=f"Страница {page + 1}/{pages} · * — обязательный параметр" if pages > 1
+                 else "* — обязательный параметр")
+    if pages > 1:
+        if page > 0:
+            view.add_item(HelpPageButton(cat, page - 1, "◀ Назад"))
+        if page < pages - 1:
+            view.add_item(HelpPageButton(cat, page + 1, "Вперёд ▶"))
+    return e, view
+
+
+class HelpSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"help:sel"):
+    """Переключатель категорий прямо в сообщении справки."""
+
+    def __init__(self, current: Optional[str] = None):
+        options = [discord.SelectOption(label=name[:100], value=key, emoji=em, description=short[:100],
+                                        default=(key == current))
+                   for key, (em, name, short, _) in HELP_CATEGORIES.items()]
+        super().__init__(discord.ui.Select(custom_id="help:sel", placeholder="Другая категория…", options=options,
+                                           min_values=1, max_values=1, row=0))
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Select, match, /):
+        return cls()
+
+    async def callback(self, interaction: discord.Interaction):
+        cfg = bot.store.cfg(interaction.guild_id)
+        embed, view = build_help(interaction.user, cfg, self.item.values[0], 0)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+
+class HelpPageButton(discord.ui.DynamicItem[discord.ui.Button], template=r"help:p:(?P<cat>[a-z]+):(?P<page>\d+)"):
+    def __init__(self, cat: str, page: int, label: str = "Стр."):
+        super().__init__(discord.ui.Button(label=label, style=discord.ButtonStyle.secondary,
+                                           custom_id=f"help:p:{cat}:{page}", row=1))
+        self.cat, self.page = cat, page
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(match["cat"], int(match["page"]), item.label or "Стр.")
+
+    async def callback(self, interaction: discord.Interaction):
+        cfg = bot.store.cfg(interaction.guild_id)
+        if self.cat not in HELP_CATEGORIES:
+            return await interaction.response.send_message("ℹ️ Такой категории больше нет. Откройте `/help` заново.", ephemeral=True)
+        embed, view = build_help(interaction.user, cfg, self.cat, self.page)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+
+@bot.tree.command(name="help", description="Справка по командам бота: выберите категорию")
+@app_commands.describe(category="Категория команд")
+@app_commands.choices(category=[app_commands.Choice(name=f"{em} {name}", value=key)
+                                for key, (em, name, _, _) in HELP_CATEGORIES.items()])
+@app_commands.guild_only()
+async def cmd_help(i: discord.Interaction, category: app_commands.Choice[str]):
+    cfg = bot.store.cfg(i.guild_id)
+    embed, view = build_help(i.user, cfg, category.value, 0)
+    await i.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
 if __name__ == "__main__":
