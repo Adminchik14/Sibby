@@ -36,7 +36,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("announce-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "13.0"
+BOT_VERSION = "13.1"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -1343,10 +1343,21 @@ async def cmd_panel(i: discord.Interaction, channel: Optional[discord.TextChanne
     await i.response.send_message(f"✅ Панель опубликована в {ch.mention}", ephemeral=True)
 
 
-@ann.command(name="resync", description="Диагностика: обновить команды бота на этом сервере и показать, что зарегистрировано")
-@app_commands.describe(clear_global="Удалить глобальные копии команд (нужно, если команды показываются дважды)")
-async def cmd_resync(i: discord.Interaction, clear_global: bool = False):
+@ann.command(name="resync", description="Диагностика: обновить команды бота на сервере и показать, что зарегистрировано")
+@app_commands.describe(clear_global="Удалить глобальные копии команд (нужно, если команды показываются дважды)",
+                       server_id="ID другого сервера (только создатель бота): обновить команды именно на нём")
+async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_id: Optional[str] = None):
     await i.response.defer(ephemeral=True)
+    guild, remote = i.guild, False
+    if server_id and server_id.strip() != str(i.guild_id):
+        if not is_creator(i.user):
+            return await i.followup.send("🚫 Обновить команды на другом сервере по ID может только создатель бота"
+                                         + (" и его команда." if team_mode_on() and bot.team_ids else "."), ephemeral=True)
+        if not server_id.strip().isdigit():
+            return await i.followup.send("❌ ID сервера должен состоять только из цифр.", ephemeral=True)
+        guild, remote = bot.get_guild(int(server_id.strip())), True
+        if guild is None:
+            return await i.followup.send("❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
 
     def describe(cmds) -> str:
         parts = []
@@ -1355,15 +1366,19 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False):
             parts.append(f"/{c.name}" + (f" ({len(subs)}: {', '.join(subs)})" if subs else ""))
         return "\n".join(parts) or "—"
 
-    lines = [f"Версия бота: **{BOT_VERSION}**"]
+    lines = [f"Версия бота: **{BOT_VERSION}**" + (f" · сервер: **{guild.name}** (`{guild.id}`)" if remote else "")]
     try:
-        bot.tree.copy_global_to(guild=i.guild)
-        synced = await bot.tree.sync(guild=i.guild)
+        bot.tree.copy_global_to(guild=guild)
+        synced = await bot.tree.sync(guild=guild)
         bot.cmd_ids.update({c.name: c.id for c in synced})
-        lines.append(f"✅ Команды на этом сервере обновлены:\n{describe(synced)}")
+        lines.append(f"✅ Команды на сервере «{guild.name}» обновлены:\n{describe(synced)}")
+        if remote:
+            await audit(guild, bot.store.cfg(guild.id), i.user.id, "settings",
+                        "Принудительная синхронизация команд по ID сервера (`/ann resync`)", True)
     except discord.HTTPException as e:
-        lines.append(f"❌ Не удалось обновить команды на сервере: {e}\n"
-                     "Скорее всего, бот приглашён без scope `applications.commands`. Пригласите его заново (раздел 3 README).")
+        lines.append(f"❌ Не удалось обновить команды на сервере «{guild.name}»: {e}\n"
+                     "Скорее всего, бот приглашён на него без scope `applications.commands`. "
+                     "Пригласите бота заново (раздел 3 README).")
     try:
         glob = await bot.tree.fetch_commands()
         lines.append(f"Глобальные команды: {', '.join('/' + c.name for c in glob) or 'нет'}")
@@ -1662,7 +1677,7 @@ def _clean(v: Optional[str]) -> Optional[str]:
 
 
 @rg.command(name="create", description="Создать новый список (для администраторов)")
-@app_commands.describe(name="Название списка, например «Состав Крайма»")
+@app_commands.describe(name="Название списка, например «Основной состав»")
 async def cmd_r_create(i: discord.Interaction, name: app_commands.Range[str, 1, 50]):
     if (err := manager_only(i)):
         return await i.response.send_message(err, ephemeral=True)
@@ -1918,7 +1933,7 @@ async def cmd_r_section_remove(i: discord.Interaction, roster: str, section: str
 @app_commands.describe(section="Секция", user="Участник",
                        prefix="Должность перед именем, например «Куратор»",
                        rank="Ранг/число после имени, например «8»",
-                       note="Пометка в рамке, например «Recrut»",
+                       note="Пометка в рамке, например «Стажёр»",
                        place="Место в секции (номер), по умолчанию — в конец")
 @app_commands.autocomplete(roster=roster_ac, section=section_ac)
 async def cmd_r_add(i: discord.Interaction, roster: str, section: str, user: discord.Member,
@@ -4085,7 +4100,7 @@ def siblings_of(cfg: dict, uid: int) -> set:
 
 
 def short_name(m) -> str:
-    """Короткое имя без должностей и фамилии семьи: «HR | Christopher Siberyak | 9» -> «Christopher»."""
+    """Короткое имя без должностей и фамилии семьи: «HR | Иван Петров | 9» -> «Иван»."""
     tokens = re.findall(r"[A-Za-zА-Яа-яЁё]{3,}", getattr(m, "display_name", "") or "")
     for t in tokens:
         if t.lower() not in NAME_STOP:
@@ -4854,6 +4869,8 @@ HELP_WHO = {   # ключ: (кому доступно словами, прове
     "fines_settings": ("управляющим (без параметров показывает настройки всем)", lambda u, c: _ANN(u, c, "fines_settings")),
     "cleanup_settings": ("управляющим; при заморозке — «контролёрам»", lambda u, c: _ANN(u, c, "cleanup")),
     "family_settings": ("управляющим (без параметров показывает настройки всем)", lambda u, c: _ANN(u, c, "family_settings")),
+    "resync": ("управляющим для своего сервера; для другого сервера по ID — только создателю и его команде",
+               lambda u, c: _ANN(u, c, "status")),
     "creator": ("создателю бота и его команде", lambda u, c: is_creator(u)),
     "primary": ("только основному создателю бота", lambda u, c: is_primary(u)),
 }
@@ -4892,8 +4909,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/ann panel channel:#управление', 'manager'),
         ('ann status', 'Быстро проверить, всё ли настроено: расписание, права, заморозка, штрафы.',
          '/ann status', 'manager_read'),
-        ('ann resync', 'Если новые команды не появились в списке Discord.',
-         '/ann resync clear_global:False', 'manager_read'),
+        ('ann resync', 'Если новые команды не появились в списке Discord: на этом сервере или на другом (создатель, по ID).',
+         '/ann resync server_id:123456789012345678', 'resync'),
     ],
     "access": [
         ('ann access_fill_warn1', 'Назначьте тех, кто ведёт список «Предупреждение #1»: роль или конкретных людей.',
@@ -4915,37 +4932,37 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
     ],
     "roster": [
         ('roster create', 'Когда нужен новый состав: отдел, команда, резерв.',
-         '/roster create name:Состав Крайма', 'roster_manage'),
+         '/roster create name:Основной состав', 'roster_manage'),
         ('roster delete', 'Когда список больше не нужен: бот уберёт и его сообщение в канале.',
-         '/roster delete roster:Состав Крайма', 'roster_manage'),
+         '/roster delete roster:Основной состав', 'roster_manage'),
         ('roster list', 'Посмотреть все списки, к которым у вас есть доступ.',
          '/roster list', 'roster_view'),
         ('roster info', 'Узнать, кто управляет списком и опубликован ли он.',
-         '/roster info roster:Состав Крайма', 'roster_view'),
+         '/roster info roster:Основной состав', 'roster_view'),
         ('roster preview', 'Проверить, как список выглядит, до публикации.',
-         '/roster preview roster:Состав Крайма', 'roster_view'),
+         '/roster preview roster:Основной состав', 'roster_view'),
         ('roster style', 'Когда нужно задать заголовок, цвет и тексты вокруг списка.',
-         '/roster style roster:Состав Крайма', 'roster_manage'),
+         '/roster style roster:Основной состав', 'roster_manage'),
         ('roster access', 'Чтобы доверить конкретный список конкретным людям: вносить и публиковать.',
-         '/roster access roster:Состав Крайма action:Публиковать target:@Куратор', 'roster_manage'),
+         '/roster access roster:Основной состав action:Публиковать target:@Куратор', 'roster_manage'),
         ('roster manage_access', 'Чтобы во время заморозки списками могли управлять не только создатель и владелец.',
          '/roster manage_access target:@Куратор', 'roster_manage'),
         ('roster section_add', 'Разбить список на блоки: руководство, основной состав, резерв.',
-         '/roster section_add roster:Состав Крайма title:Руководство', 'roster_edit'),
+         '/roster section_add roster:Основной состав title:Руководство', 'roster_edit'),
         ('roster section_rename', 'Когда блок нужно назвать иначе.',
-         '/roster section_rename roster:Состав Крайма section:Руководство new_title:Ответственные', 'roster_edit'),
+         '/roster section_rename roster:Основной состав section:Руководство new_title:Ответственные', 'roster_edit'),
         ('roster section_remove', 'Когда блок больше не нужен.',
-         '/roster section_remove roster:Состав Крайма section:Резерв force:True', 'roster_edit'),
+         '/roster section_remove roster:Основной состав section:Резерв force:True', 'roster_edit'),
         ('roster add', 'Добавить человека в состав с должностью, рангом и пометкой.',
-         '/roster add roster:Состав Крайма section:Руководство user:@Иван prefix:Куратор rank:8 note:Recrut', 'roster_edit'),
+         '/roster add roster:Основной состав section:Руководство user:@Иван prefix:Куратор rank:8 note:Стажёр', 'roster_edit'),
         ('roster edit', 'При повышении, переводе в другую секцию или смене пометки.',
-         '/roster edit roster:Состав Крайма user:@Иван rank:9 section:Руководство', 'roster_edit'),
+         '/roster edit roster:Основной состав user:@Иван rank:9 section:Руководство', 'roster_edit'),
         ('roster remove', 'Когда участник покинул состав.',
-         '/roster remove roster:Состав Крайма user:@Иван', 'roster_edit'),
+         '/roster remove roster:Основной состав user:@Иван', 'roster_edit'),
         ('roster publish', 'Один раз отправьте список в канал: дальше он обновляется сам при любых изменениях.',
-         '/roster publish roster:Состав Крайма channel:#состав', 'roster_publish'),
+         '/roster publish roster:Основной состав channel:#состав', 'roster_publish'),
         ('roster unpublish', 'Если список нужно временно скрыть, не удаляя данные.',
-         '/roster unpublish roster:Состав Крайма', 'roster_publish'),
+         '/roster unpublish roster:Основной состав', 'roster_publish'),
     ],
     "freeze": [
         ('freeze on', 'Когда нужно временно запретить любые правки, например на время проверки.',
@@ -5003,25 +5020,25 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
     ],
     "family": [
         ('family marry', 'Для шутки, праздника или настоящей игровой свадьбы.',
-         '/family marry user:@Александр ring:Бриллиантовое', 'all'),
+         '/family marry user:@Мария ring:Бриллиантовое', 'all'),
         ('family adopt', 'Чтобы собрать семью: «родитель» и «ребёнок».',
-         '/family adopt user:@Ангел', 'all'),
+         '/family adopt user:@Пётр', 'all'),
         ('family bestie', 'Чтобы закрепить дружбу: лучший друг один на человека.',
-         '/family bestie user:@Никита', 'all'),
+         '/family bestie user:@Иван', 'all'),
         ('family divorce', 'Если брак пора закончить.',
          '/family divorce', 'all'),
         ('family unbestie', 'Если дружба закончилась.',
          '/family unbestie', 'all'),
         ('family disown', 'Чтобы убрать связь «родитель и ребёнок».',
-         '/family disown user:@Ангел', 'all'),
+         '/family disown user:@Пётр', 'all'),
         ('family familytree', 'Показать всю семью одним взглядом.',
-         '/family familytree user:@Ангел', 'all'),
+         '/family familytree user:@Пётр', 'all'),
         ('family profile', 'Посмотреть семейную карточку человека.',
-         '/family profile user:@Александр', 'all'),
+         '/family profile user:@Мария', 'all'),
         ('family compatibility', 'Для развлечения: насколько вы подходите друг другу сегодня.',
-         '/family compatibility user:@Александр', 'all'),
+         '/family compatibility user:@Мария', 'all'),
         ('family ship', 'Придумать и оценить пару из двух участников.',
-         '/family ship user1:@Никита user2:@Александр', 'all'),
+         '/family ship user1:@Иван user2:@Мария', 'all'),
         ('family ring', 'Обновить кольцо к годовщине или заказать гравировку.',
          '/family ring style:Платиновое engraving:Навсегда', 'all'),
         ('family gift', 'Порадовать участника, особенно в праздник.',
