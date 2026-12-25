@@ -1,13 +1,13 @@
 """
-Бот еженедельных объявлений с предварительным сбором данных.
+Многофункциональный бот для Discord-сообщества.
 
-Схема работы:
-  за N минут до объявления -> бот шлёт в канал сбора сообщение с тремя меню выбора
-  пользователей + кнопка «Зафиксировать» (после нажатия -> «Внести изменения»);
-  в назначенное время -> бот отправляет объявление одним сообщением от своего имени:
-  сверху пинги участников из списков, ниже embed с объявлением.
+Модули:
+  • еженедельное объявление с предварительным сбором данных (меню выбора, фиксация, embed с пингами);
+  • права на каждое действие, режим заморозки, иммунитет владельца и привилегии создателя;
+  • списки составов, штрафы (профиль, оплата, обжалование), журнал действий, очистка хранилища;
+  • семейные отношения, справка /help, статус бота (Rich Presence).
 
-Права на каждое действие настраиваются отдельно (см. /ann access_*).
+Все данные хранятся в data.json, настройки меняются слэш-командами (см. /help и README).
 """
 import asyncio
 import copy
@@ -33,10 +33,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("announce-bot")
+log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "13.1"
+BOT_VERSION = "13.2"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -549,7 +549,7 @@ class CollectView(discord.ui.View):
 
 
 # ───────────────────────────── бот ─────────────────────────────
-class AnnounceBot(discord.Client):
+class CommunityBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())
         self.tree = app_commands.CommandTree(self)
@@ -652,7 +652,7 @@ class AnnounceBot(discord.Client):
             await self.sync_guild(guild)
 
 
-bot = AnnounceBot()
+bot = CommunityBot()
 
 
 async def send_collect(guild: discord.Guild, cfg: dict, ann_dt: datetime):
@@ -1028,7 +1028,7 @@ class AnnGroup(app_commands.Group):
 
 ann = AnnGroup(
     name="ann",
-    description="Настройка бота объявлений",
+    description="Настройка бота: объявления, сбор данных, права, статус",
     guild_only=True,
 )
 
