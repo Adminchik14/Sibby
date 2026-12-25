@@ -36,7 +36,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "13.2"
+BOT_VERSION = "13.3"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -1065,6 +1065,36 @@ async def tz_autocomplete(interaction: discord.Interaction, current: str) -> lis
     return out[:25]
 
 
+def server_choices(interaction: discord.Interaction, current: str,
+                   allowed=None) -> list[app_commands.Choice[str]]:
+    """Список серверов «Название (ID)» для параметра server_id. Создатель бота видит все серверы бота,
+    остальные — только текущий: названия чужих серверов не раскрываются."""
+    if is_creator(interaction.user):
+        guilds = sorted(bot.guilds, key=lambda g: (g.id != interaction.guild_id, g.name.lower()))
+    else:
+        guilds = [interaction.guild] if interaction.guild else []
+    q = current.lower().strip()
+    out = []
+    for g in guilds:
+        if q not in g.name.lower() and q not in str(g.id):
+            continue
+        if allowed is not None and not allowed(g):
+            continue
+        tail = f" ({g.id})"
+        out.append(app_commands.Choice(name=g.name[:100 - len(tail)] + tail, value=str(g.id)))
+        if len(out) >= 25:          # больше Discord не показывает, остальные находятся поиском
+            break
+    return out
+
+
+async def server_ac(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    return server_choices(interaction, current)
+
+
+async def frozen_server_ac(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    return server_choices(interaction, current, lambda g: frozen(bot.store.cfg(g.id)))
+
+
 class TimezoneSelect(discord.ui.Select):
     def __init__(self, current: str):
         options = [
@@ -1345,7 +1375,8 @@ async def cmd_panel(i: discord.Interaction, channel: Optional[discord.TextChanne
 
 @ann.command(name="resync", description="Диагностика: обновить команды бота на сервере и показать, что зарегистрировано")
 @app_commands.describe(clear_global="Удалить глобальные копии команд (нужно, если команды показываются дважды)",
-                       server_id="ID другого сервера (только создатель бота): обновить команды именно на нём")
+                       server_id="Сервер из списка (другой сервер — только создатель бота)")
+@app_commands.autocomplete(server_id=server_ac)
 async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_id: Optional[str] = None):
     await i.response.defer(ephemeral=True)
     guild, remote = i.guild, False
@@ -1354,7 +1385,7 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
             return await i.followup.send("🚫 Обновить команды на другом сервере по ID может только создатель бота"
                                          + (" и его команда." if team_mode_on() and bot.team_ids else "."), ephemeral=True)
         if not server_id.strip().isdigit():
-            return await i.followup.send("❌ ID сервера должен состоять только из цифр.", ephemeral=True)
+            return await i.followup.send("❌ Выберите сервер из списка (или впишите его ID цифрами).", ephemeral=True)
         guild, remote = bot.get_guild(int(server_id.strip())), True
         if guild is None:
             return await i.followup.send("❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
@@ -2370,7 +2401,8 @@ def target_guild(i: discord.Interaction, server_id: Optional[str]) -> Optional[d
 
 @cg.command(name="owner_immunity", description="Включить или выключить иммунитет владельца сервера к ограничениям")
 @app_commands.describe(enabled="Да — владелец сервера не ограничен ничем (по умолчанию); нет — он как обычный участник",
-                       server_id="ID сервера (по умолчанию — текущий)")
+                       server_id="Сервер из списка (по умолчанию — текущий)")
+@app_commands.autocomplete(server_id=server_ac)
 async def cmd_c_immunity(i: discord.Interaction, enabled: bool, server_id: Optional[str] = None):
     guild = target_guild(i, server_id)
     if guild is None:
@@ -2439,7 +2471,8 @@ async def cmd_c_servers(i: discord.Interaction):
 
 
 @cg.command(name="unfreeze", description="Принудительно выключить заморозку на любом сервере")
-@app_commands.describe(server_id="ID сервера (по умолчанию — текущий)")
+@app_commands.describe(server_id="Сервер из списка (по умолчанию — текущий)")
+@app_commands.autocomplete(server_id=frozen_server_ac)
 async def cmd_c_unfreeze(i: discord.Interaction, server_id: Optional[str] = None):
     guild = target_guild(i, server_id)
     if guild is None:
@@ -2595,11 +2628,12 @@ async def cmd_au_channel(i: discord.Interaction, channel: Optional[discord.TextC
 
 @au.command(name="recent", description="Последние записи журнала: кто, когда и что менял")
 @app_commands.describe(count="Сколько записей показать", kind="Тип записей",
-                       server_id="ID сервера (только для создателя бота)")
+                       server_id="Сервер из списка (другой — только для создателя бота)")
 @app_commands.choices(kind=[app_commands.Choice(name=n, value=k) for k, n in KIND_NAMES.items()])
+@app_commands.autocomplete(server_id=server_ac)
 async def cmd_au_recent(i: discord.Interaction, count: app_commands.Range[int, 1, 50] = 15,
                         kind: Optional[app_commands.Choice[str]] = None, server_id: Optional[str] = None):
-    if server_id and not is_creator(i.user):
+    if server_id and server_id.strip() != str(i.guild_id) and not is_creator(i.user):
         return await i.response.send_message("🚫 Смотреть журнал другого сервера может только создатель бота"
                                              + (" и его команда." if team_mode_on() and bot.team_ids else "."),
                                              ephemeral=True)
@@ -4910,7 +4944,7 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
         ('ann status', 'Быстро проверить, всё ли настроено: расписание, права, заморозка, штрафы.',
          '/ann status', 'manager_read'),
         ('ann resync', 'Если новые команды не появились в списке Discord: на этом сервере или на другом (создатель, по ID).',
-         '/ann resync server_id:123456789012345678', 'resync'),
+         '/ann resync server_id:(из списка)', 'resync'),
     ],
     "access": [
         ('ann access_fill_warn1', 'Назначьте тех, кто ведёт список «Предупреждение #1»: роль или конкретных людей.',
@@ -5052,13 +5086,13 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
     ],
     "creator": [
         ('creator owner_immunity', 'Если владельцу сервера нужно подчиняться тем же правилам, что и остальным.',
-         '/creator owner_immunity enabled:False server_id:123456789', 'creator'),
+         '/creator owner_immunity enabled:False server_id:(из списка)', 'creator'),
         ('creator team_mode', 'Когда нужно оставить безграничные права только основному создателю.',
          '/creator team_mode enabled:True', 'primary'),
         ('creator servers', 'Обзор всех серверов, где работает бот.',
          '/creator servers', 'creator'),
         ('creator unfreeze', 'Аварийно снять заморозку на сервере.',
-         '/creator unfreeze server_id:123456789', 'creator'),
+         '/creator unfreeze server_id:(из списка)', 'creator'),
         ('creator info', 'Проверить, какая версия запущена и жив ли бот.',
          '/creator info', 'creator'),
         ('creator presence_set', 'Показать в профиле бота, чем он «занимается».',
