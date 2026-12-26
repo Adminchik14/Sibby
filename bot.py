@@ -37,7 +37,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "15.0"
+BOT_VERSION = "18.0"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -125,7 +125,7 @@ DEFAULTS = {
     "time": "18:00",
     "lead": 30,              # за сколько минут до объявления слать сбор данных
     "tz": "Europe/Moscow",
-    "embed_title": "💰 День дани",
+    "embed_title": "💰 День налога",
     "embed_intro": (
         "Доброго времени суток!\n"
         "**Каждое воскресенье, каждую неделю платим налоги в размере 40.000**"
@@ -177,10 +177,12 @@ DEFAULTS = {
         "access": {"issue": {"users": [], "roles": []}, "review": {"users": [], "roles": []}},
         "items": {},              # номер штрафа -> данные
     },
-    "tax": {                 # еженедельная дань (/tax ...)
+    "style": {"colours": {}, "banners": {}},   # цвета и баннеры (/style)
+    "tax": {                 # еженедельный налог (/tax ...)
         "enabled": False, "amount": 40000, "source": "roster", "roster": None, "role": None,
         "role1": None, "role2": None, "rank_mode": "remove", "rank_roles": [], "channel": None,
         "members": {}, "requests": {}, "next_id": 1, "last_cycle": "",
+        "week_start": 0, "report_channel": None, "report": None, "income": 0,
         "access": {"review": {"users": [], "roles": []}, "manage": {"users": [], "roles": []}},
     },
     "log_channel": None,     # канал журнала действий (/audit channel)
@@ -224,8 +226,11 @@ class Store:
             c["cleanup"].setdefault(tgt, {})
             for k, v in base.items():
                 c["cleanup"][tgt].setdefault(k, v)
+        c.setdefault("style", {"colours": {}, "banners": {}})
         for k, v in DEFAULTS["tax"].items():
             c["tax"].setdefault(k, copy.deepcopy(v))
+        if c["embed_title"] == "💰 День дани":
+            c["embed_title"] = "💰 День налога"
         for a in ("issue", "review"):
             c["fines"]["access"].setdefault(a, {"users": [], "roles": []})
         # Миграция со старой версии: общий список «редакторов» -> права на внесение/фиксацию/изменение
@@ -321,12 +326,14 @@ KIND_EMOJI = {"cleanup": "🧹", "fines": "💸", "freeze": "❄️", "immunity"
               "settings": "⚙️", "roster": "📚", "publish": "📣", "tax": "💰"}
 KIND_NAMES = {"cleanup": "Очистка хранилища", "fines": "Штрафы", "freeze": "Заморозка", "immunity": "Иммунитет и привилегии", "access": "Выдача доступа",
               "creator": "Действия создателя", "action": "Сбор и объявления", "settings": "Настройки",
-              "roster": "Списки составов", "publish": "Публикации", "tax": "Дань"}
+              "roster": "Списки составов", "publish": "Публикации", "tax": "Налог"}
 
 
-def cmd_mention(path: str) -> str:
-    """Кликабельное упоминание команды (если ID известен), иначе обычный текст."""
-    cid = bot.cmd_ids.get(path.split()[0])
+def cmd_mention(path: str, guild_id: Optional[int] = None) -> str:
+    """Кликабельное упоминание команды (если ID известен), иначе обычный текст.
+    У копий команд на сервере свои ID, поэтому сначала ищем их."""
+    head = path.split()[0]
+    cid = bot.guild_cmd_ids.get(guild_id, {}).get(head) or bot.cmd_ids.get(head)
     return f"</{path}:{cid}>" if cid else f"`/{path}`"
 
 
@@ -427,6 +434,105 @@ def usable_state(cfg: dict, key: Optional[str]) -> Optional[dict]:
     return None
 
 
+# ───────────────────────────── единое оформление сообщений ─────────────────────────────
+# Все ответы бота выходят в виде embed, а команды в них — кликабельные: нажатие вставляет команду в строку ввода.
+# Ссылки на команды Discord рисует только в тексте, описании и значениях полей (не в заголовках и подписях).
+STYLE_COLOURS = (
+    (("✅", "🔓", "🟢", "🎉"), discord.Colour.from_rgb(67, 181, 129)),
+    (("❌", "🚫", "✖", "🔴"), discord.Colour.from_rgb(237, 66, 69)),
+    (("⚠", "⏰", "🟡", "⏳"), discord.Colour.from_rgb(250, 166, 26)),
+    (("🔒", "❄"), discord.Colour.from_rgb(120, 200, 245)),
+)
+PING_RE = re.compile(r"<@[!&]?\d+>")
+CMD_RE = re.compile(r"`/([a-z_]+(?: [a-z_0-9]+)?)((?: [^`\n]*)?)`|(?<![\w/<`:])/([a-z_]+(?: [a-z_0-9]+)?)(?![\w:/])")
+
+
+def linkify(text: str, guild_id: Optional[int]) -> str:
+    """Заменяет «/команда» на кликабельную ссылку. Неизвестные команды и адреса не трогает."""
+    live = set(live_paths())
+
+    def sub(m):
+        path = m.group(1) or m.group(3)
+        rest = (m.group(2) or "").strip()
+        if path not in live:                         # «/help category:…» или «/tax слово»
+            head, _, tail = path.partition(" ")
+            if head not in live:
+                return m.group(0)
+            path, rest = head, f"{tail} {rest}".strip()
+        link = cmd_mention(path, guild_id)
+        if not link.startswith("</"):
+            return m.group(0)
+        return f"{link} `{rest}`" if rest else link
+
+    # уже готовые ссылки переписываем на ID именно этого сервера
+    text = re.sub(r"</([a-z_0-9 ]+):\d+>", lambda m: cmd_mention(m.group(1), guild_id), text)
+    return CMD_RE.sub(sub, text)
+
+
+def polish(embed: discord.Embed, guild_id: Optional[int]) -> discord.Embed:
+    if embed.description:
+        new = linkify(embed.description, guild_id)
+        if len(new) <= 4096:
+            embed.description = new
+    for n, f in enumerate(embed.fields):
+        new = linkify(f.value, guild_id)
+        if new != f.value and len(new) <= 1024:
+            embed.set_field_at(n, name=f.name, value=new, inline=f.inline)
+    return embed
+
+
+def card(text: str, guild_id: Optional[int] = None) -> discord.Embed:
+    """Короткий ответ в виде карточки; цвет — по значку в начале."""
+    found = next((n for n, (marks, _) in enumerate(STYLE_COLOURS[:3]) if text.startswith(marks)), None)
+    if found is not None:
+        kind, colour = ("success", "error", "warning")[found], STYLE_COLOURS[found][1]
+    else:
+        frost = text.startswith(STYLE_COLOURS[3][0])
+        kind, colour = "info", STYLE_COLOURS[3][1] if frost else discord.Colour.blurple()
+    return polish(discord.Embed(description=text[:4096], colour=style_colour(guild_id, kind, colour)), guild_id)
+
+
+def dress(content, kwargs: dict, guild_id: Optional[int], public: bool = False):
+    """Оформляет исходящее сообщение. Возвращает (content, kwargs)."""
+    if kwargs.get("embed") is not None:
+        polish(kwargs["embed"], guild_id)
+    elif content and not kwargs.get("embeds") and PING_RE.sub("", content).strip():
+        kwargs["embed"] = card(content, guild_id)
+        allowed = kwargs.get("allowed_mentions")
+        silent = allowed is not None and allowed.users is False and allowed.roles is False
+        # упоминания внутри embed не пингуют, поэтому в открытых сообщениях оставляем их ещё и над карточкой
+        content = (" ".join(PING_RE.findall(content))[:2000] or None) if public and not silent else None
+    return content, kwargs
+
+
+async def say(i: discord.Interaction, content=None, **kwargs):
+    content, kwargs = dress(content, kwargs, i.guild_id, not kwargs.get("ephemeral"))
+    await i.response.send_message(content, **kwargs)
+
+
+async def follow(i: discord.Interaction, content=None, **kwargs):
+    content, kwargs = dress(content, kwargs, i.guild_id, not kwargs.get("ephemeral"))
+    if content is not None:
+        kwargs["content"] = content
+    return await i.followup.send(**kwargs)
+
+
+async def redraw(i: discord.Interaction, **kwargs):
+    had = "content" in kwargs
+    content, rest = dress(kwargs.pop("content", None), dict(kwargs), i.guild_id)
+    if had:
+        rest["content"] = content
+    await i.response.edit_message(**rest)
+
+
+async def rewrite(i: discord.Interaction, **kwargs):
+    had = "content" in kwargs
+    content, rest = dress(kwargs.pop("content", None), dict(kwargs), i.guild_id)
+    if had:
+        rest["content"] = content
+    await i.edit_original_response(**rest)
+
+
 # ───────────────────────────── объявление ─────────────────────────────
 def _colour(cfg: dict) -> discord.Colour:
     try:
@@ -435,37 +541,45 @@ def _colour(cfg: dict) -> discord.Colour:
         return discord.Colour(0xE74C3C)
 
 
-def build_announcement(cfg: dict, st: Optional[dict]):
+def build_announcement(cfg: dict, st: Optional[dict], guild: Optional[discord.Guild] = None):
     """Возвращает (текст с пингами или None, embed)."""
+    gid = guild.id if guild else None
     e = discord.Embed(
         title=cfg["embed_title"] or None,
         description=cfg["embed_intro"] or None,
         colour=_colour(cfg),
         timestamp=discord.utils.utcnow(),
     )
+    if guild and guild.icon:
+        e.set_thumbnail(url=guild.icon.url)
     ids: list[int] = []
     for field, _ in FIELDS:
         members = st.get(field, []) if st else []
-        people = (clip_mentions(members, 1000 - len(cfg["rules"].get(field, ""))) if members
-                  else cfg["fallbacks"][field])
         rule = cfg["rules"].get(field, "")
-        value = f"{rule}\n\n{people}" if rule else people
-        e.add_field(name=ANN_NAMES[field], value=value[:1024], inline=False)
-        for uid in members:
-            if uid not in ids:
-                ids.append(uid)
-    if cfg["fines"]["announce_hint"]:
-        e.add_field(name="💳 Оплата штрафов",
-                    value=f"Посмотреть свои штрафы и оплатить: {cmd_mention('fines profile')}", inline=False)
+        quoted = "\n".join(f"> {x}" for x in rule.splitlines()) if rule else ""
+        room = 980 - len(quoted)
+        if not members:
+            people = cfg["fallbacks"][field]
+        elif len(members) <= 15:
+            people = "\n".join(f"▸ <@{u}>" for u in members)
+        else:
+            people = clip_mentions(members, room)
+        name = ANN_NAMES[field] + (f" · {len(members)} чел." if members else "")
+        e.add_field(name=name, value="\n".join(x for x in (quoted, people) if x)[:1024] + "\n\u200b", inline=False)
+        ids += [u for u in members if u not in ids]
+    pay = []
     if cfg["tax"]["enabled"]:
-        e.add_field(name="💰 Оплата дани", value=f"Отчёт-вложение, в том числе наперёд: {cmd_mention('tax pay')}",
-                    inline=False)
+        pay.append(f"▸ Налог, в том числе наперёд: {cmd_mention('tax pay', gid)}")
+    if cfg["fines"]["announce_hint"]:
+        pay.append(f"▸ Штрафы: {cmd_mention('fines profile', gid)}")
+    if pay:
+        e.add_field(name="💳 Как оплатить", value="\n".join(pay), inline=False)
     if cfg["embed_footer"]:
-        e.set_footer(text=cfg["embed_footer"])
+        e.set_footer(text=cfg["embed_footer"], icon_url=guild.icon.url if guild and guild.icon else None)
     if cfg["embed_image"]:
         e.set_image(url=cfg["embed_image"])
     pings = [f"<@&{r}>" for r in cfg["ping_roles"]] + [f"<@{u}>" for u in ids]
-    return (" ".join(pings)[:2000] or None), e
+    return (" ".join(pings)[:2000] or None), polish(e, gid)
 
 
 # ───────────────────────────── интерфейс сбора данных ─────────────────────────────
@@ -494,15 +608,15 @@ async def check(interaction: discord.Interaction, cfg: dict, st: Optional[dict],
     """Проверка состояния сообщения и прав на конкретное действие. Выполняется при КАЖДОМ нажатии,
     поэтому заморозка и отозванный доступ действуют и на уже открытые меню."""
     if not st or st.get("message_id") != interaction.message.id:
-        await interaction.response.send_message("Это сообщение устарело.", ephemeral=True)
+        await say(interaction, "Это сообщение устарело.", ephemeral=True)
         return False
     if st.get("closed"):
-        await interaction.response.send_message("Объявление уже отправлено.", ephemeral=True)
+        await say(interaction, "Объявление уже отправлено.", ephemeral=True)
         return False
     if not has_access(interaction.user, cfg, action):
         # Перерисовываем сообщение, чтобы выбор отказанного пользователя не «залип» на его экране
-        await interaction.response.edit_message(embed=build_embed(st), view=CollectView(st))
-        await interaction.followup.send(
+        await redraw(interaction, embed=build_embed(st), view=CollectView(st))
+        await follow(interaction, 
             f"🚫 У вас нет доступа к действию: **{ACTION_LABELS[action]}**.{freeze_hint(cfg)}", ephemeral=True)
         return False
     return True
@@ -531,14 +645,14 @@ class FieldSelect(discord.ui.UserSelect):
         if not await check(interaction, cfg, st, action):
             return
         if st.get("locked"):
-            await interaction.response.edit_message(embed=build_embed(st), view=CollectView(st))
-            await interaction.followup.send("🔒 Списки зафиксированы. Сначала нажмите «Внести изменения».",
+            await redraw(interaction, embed=build_embed(st), view=CollectView(st))
+            await follow(interaction, "🔒 Списки зафиксированы. Сначала нажмите «Внести изменения».",
                                             ephemeral=True)
             return
         old, new = set(st[self.field]), [u.id for u in self.values]
         st[self.field] = new
         bot.store.save()
-        await interaction.response.edit_message(embed=build_embed(st), view=CollectView(st))
+        await redraw(interaction, embed=build_embed(st), view=CollectView(st))
         if old != set(new):
             await audit(interaction.guild, cfg, interaction.user.id, "action",
                         f"Список «{FIELD_LABELS[self.field]}»: добавлено {len(set(new) - old)}, убрано {len(old - set(new))}",
@@ -566,7 +680,7 @@ class ToggleButton(discord.ui.Button):
         st["locked"] = not st.get("locked")
         st["locked_by"] = interaction.user.id if st["locked"] else None
         bot.store.save()
-        await interaction.response.edit_message(embed=build_embed(st), view=CollectView(st))
+        await redraw(interaction, embed=build_embed(st), view=CollectView(st))
         await audit(interaction.guild, cfg, interaction.user.id, "action",
                     "Списки зафиксированы" if st["locked"] else "Фиксация снята, списки открыты для изменений",
                     override_for(interaction.user, cfg, action))
@@ -584,12 +698,13 @@ class CollectView(discord.ui.View):
 class CommunityBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
-        intents.members = os.getenv("MEMBERS_INTENT", "").strip() == "1"   # нужен только для дани по роли
+        intents.members = os.getenv("MEMBERS_INTENT", "").strip() == "1"   # нужен только для налога по роли
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
         self.store = Store(DATA_FILE)
         self._guilds_synced = False
         self.cmd_ids: dict[str, int] = {}    # название команды верхнего уровня -> ID (для упоминаний команд)
+        self.guild_cmd_ids: dict[int, dict] = {}   # то же для копий команд на конкретных серверах
         self.creator_ids: set[int] = set()   # основной создатель (+ CREATOR_IDS)
         self.team_ids: set[int] = set()      # остальные участники команды разработчиков (если бот создан командой)
         self.team_name: Optional[str] = None
@@ -631,7 +746,8 @@ class CommunityBot(discord.Client):
         self.tree.add_command(cl)
         self.tree.add_command(fm)
         self.tree.add_command(tx)
-        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton)   # кнопки штрафов работают и после перезапуска бота
+        self.tree.add_command(sg)
+        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton, TaxMenuButton)   # кнопки штрафов работают и после перезапуска бота
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
         log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
@@ -663,7 +779,7 @@ class CommunityBot(discord.Client):
         try:
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
-            self.cmd_ids.update({c.name: c.id for c in synced})
+            self.guild_cmd_ids[guild.id] = {c.name: c.id for c in synced}
             log.info("Команды синхронизированы на «%s»: %s", guild.name, ", ".join(c.name for c in synced))
             return True
         except discord.HTTPException as e:
@@ -681,6 +797,21 @@ class CommunityBot(discord.Client):
                     await self.http.bulk_upsert_global_commands(self.application_id, [])
                 except discord.HTTPException:
                     log.exception("Не удалось очистить глобальные команды")
+
+        await self.load_command_ids()
+
+    async def load_command_ids(self):
+        """Узнаёт ID команд, чтобы упоминания оставались кликабельными и после перезапуска."""
+        for guild in [None] + list(self.guilds):
+            try:
+                found = {c.name: c.id for c in await self.tree.fetch_commands(guild=guild)}
+            except discord.HTTPException:
+                log.warning("Не удалось получить ID команд (%s)", guild.name if guild else "глобальные")
+                continue
+            if guild is None:
+                self.cmd_ids.update(found)
+            elif found:
+                self.guild_cmd_ids[guild.id] = found
 
     async def on_guild_join(self, guild: discord.Guild):
         if SYNC_GUILDS:
@@ -709,7 +840,7 @@ async def send_reminder(guild: discord.Guild, cfg: dict, st: dict):
     text = (f"⏰ Объявление <t:{st['announce_ts']}:R>, а списки ещё не зафиксированы.\n"
             + (f"Пока пусто: {', '.join(empty)}.\n" if empty else "") + f"[Открыть сбор данных]({link})")
     ping = fill_pings(cfg) if cfg["collect_ping"] else ""
-    await ch.send(f"{ping}\n{text}".strip()[:2000],
+    await ch.send(ping or None, embed=card(text, guild.id),
                   allowed_mentions=discord.AllowedMentions(roles=True, users=True))
 
 
@@ -731,7 +862,7 @@ async def send_collect(guild: discord.Guild, cfg: dict, ann_dt: datetime):
     if cfg["collect_ping"]:
         ping = fill_pings(cfg)
         if ping:
-            content = f"{ping}\nНужно внести данные для объявления."
+            content = ping      # само приглашение — в карточке сбора
     msg = await ch.send(
         content=content,
         embed=build_embed(st),
@@ -771,8 +902,7 @@ async def send_announcement(guild: discord.Guild, cfg: dict, key: Optional[str],
         # mark пуст, если отправляют задолго до срока: тогда неделя не подводится
         cycle = datetime.fromisoformat(mark).date().isoformat() if mark else upcoming(cfg).date().isoformat()
         st = tax_announce_state(guild, cfg, st, cycle)
-    content, embed = build_announcement(cfg, st)
-    await ch.send(content, embed=embed,
+    await ch.send(**announcement_message(cfg, st, guild),
                   allowed_mentions=discord.AllowedMentions(users=True, roles=True))
     if cycle and mark:
         await tax_commit(guild, cfg, cycle, st)
@@ -834,14 +964,14 @@ class ConfirmAnnounceView(discord.ui.View):
         cfg = bot.store.cfg(interaction.guild_id)
         # права проверяются заново в момент подтверждения: заморозка могла включиться, пока окно было открыто
         if not has_access(interaction.user, cfg, "send_announce"):
-            return await interaction.response.edit_message(content=deny_text("send_announce", cfg), view=None)
-        await interaction.response.edit_message(content="⏳ Отправляю…", view=None)
-        await interaction.edit_original_response(
+            return await redraw(interaction, content=deny_text("send_announce", cfg), view=None)
+        await redraw(interaction, content="⏳ Отправляю…", view=None)
+        await rewrite(interaction, 
             content=await do_send_announce(interaction.guild, cfg, interaction.user))
 
     @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
     async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Отменено.", view=None)
+        await redraw(interaction, content="Отменено.", view=None)
 
 
 class PanelView(discord.ui.View):
@@ -855,9 +985,9 @@ class PanelView(discord.ui.View):
     async def collect_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         cfg = bot.store.cfg(interaction.guild_id)
         if not has_access(interaction.user, cfg, "send_collect"):
-            return await interaction.response.send_message(deny_text("send_collect", cfg), ephemeral=True)
+            return await say(interaction, deny_text("send_collect", cfg), ephemeral=True)
         await interaction.response.defer(ephemeral=True)
-        await interaction.followup.send(
+        await follow(interaction, 
             await do_send_collect(interaction.guild, cfg, False, interaction.user), ephemeral=True)
 
     @discord.ui.button(label="Мои штрафы", emoji="💸",
@@ -865,15 +995,15 @@ class PanelView(discord.ui.View):
     async def fines_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         cfg = bot.store.cfg(interaction.guild_id)
         embed, view = build_profile(interaction.guild, cfg, interaction.user.id, interaction.user, 0)
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await say(interaction, embed=embed, view=view, ephemeral=True)
 
     @discord.ui.button(label="Отправить объявление", emoji="📣",
                        style=discord.ButtonStyle.danger, custom_id="panel:announce")
     async def announce_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         cfg = bot.store.cfg(interaction.guild_id)
         if not has_access(interaction.user, cfg, "send_announce"):
-            return await interaction.response.send_message(deny_text("send_announce", cfg), ephemeral=True)
-        await interaction.response.send_message(
+            return await say(interaction, deny_text("send_announce", cfg), ephemeral=True)
+        await say(interaction, 
             "Отправить объявление **прямо сейчас** с текущими данными?",
             view=ConfirmAnnounceView(), ephemeral=True)
 
@@ -1097,7 +1227,7 @@ class AnnGroup(app_commands.Group):
         name = interaction.command.name if interaction.command else ""
         ok, text = ann_decision(interaction.user, cfg, name)
         if not ok:
-            await interaction.response.send_message(text, ephemeral=True)
+            await say(interaction, text, ephemeral=True)
             return False
         if name not in NOT_LOGGED_ANN and not name.startswith("access_"):
             override = is_creator(interaction.user) and not ann_decision(interaction.user, cfg, name, False)[0]
@@ -1117,7 +1247,7 @@ async def cmd_channels(i: discord.Interaction, announce: discord.TextChannel, co
     cfg = bot.store.cfg(i.guild_id)
     cfg["announce_channel"], cfg["collect_channel"] = announce.id, collect.id
     bot.store.save()
-    await i.response.send_message(
+    await say(i, 
         f"✅ Объявления: {announce.mention}\n✅ Сбор данных: {collect.mention}", ephemeral=True
     )
 
@@ -1187,13 +1317,13 @@ class TimezoneSelect(discord.ui.Select):
         cfg = bot.store.cfg(interaction.guild_id)
         ok, text = ann_decision(interaction.user, cfg, "timezone")   # меню могло быть открыто до заморозки
         if not ok:
-            return await interaction.response.edit_message(content=text, view=None)
+            return await redraw(interaction, content=text, view=None)
         cfg["tz"] = self.values[0]
         await audit(interaction.guild, cfg, interaction.user.id, "settings", f"Часовой пояс: {self.values[0]}",
                     is_creator(interaction.user) and not ann_decision(interaction.user, cfg, "timezone", False)[0])
         await interaction.response.defer()
         info = await apply_schedule_change(interaction.guild, cfg)
-        await interaction.edit_original_response(
+        await rewrite(interaction, 
             content=f"✅ Часовой пояс: **{cfg['tz']}** ({tz_offset_label(cfg['tz'])})\n{info}", view=None)
 
 
@@ -1206,7 +1336,7 @@ class TimezoneView(discord.ui.View):
 @ann.command(name="timezone", description="Выбрать часовой пояс из списка")
 async def cmd_timezone(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
-    await i.response.send_message(
+    await say(i, 
         f"Сейчас: **{cfg['tz']}** ({tz_offset_label(cfg['tz'])}).\nВыберите новый часовой пояс. "
         "Если нужного нет в списке, используйте `/ann schedule` — там параметр `tz` ищет среди всех поясов.",
         view=TimezoneView(cfg["tz"]), ephemeral=True)
@@ -1226,11 +1356,11 @@ async def cmd_schedule(i: discord.Interaction, day: Optional[app_commands.Choice
         try:
             h, m = parse_hhmm(time)
         except ValueError:
-            return await i.followup.send("❌ Неверное время. Нужен формат ЧЧ:ММ, например 18:00.", ephemeral=True)
+            return await follow(i, "❌ Неверное время. Нужен формат ЧЧ:ММ, например 18:00.", ephemeral=True)
         cfg["time"] = f"{h:02d}:{m:02d}"
     if tz:
         if tz not in ALL_ZONES:
-            return await i.followup.send(
+            return await follow(i, 
                 "❌ Такого часового пояса нет. Выберите из подсказок или используйте `/ann timezone`.",
                 ephemeral=True)
         cfg["tz"] = tz
@@ -1239,7 +1369,7 @@ async def cmd_schedule(i: discord.Interaction, day: Optional[app_commands.Choice
     if lead is not None:
         cfg["lead"] = lead
     info = await apply_schedule_change(i.guild, cfg)
-    await i.followup.send(
+    await follow(i, 
         f"✅ {DAYS[cfg['weekday']]}, {cfg['time']} ({cfg['tz']}), сбор данных за {cfg['lead']} мин.\n{info}",
         ephemeral=True)
 
@@ -1271,12 +1401,12 @@ class EmbedModal(discord.ui.Modal, title="Оформление объявлен�
     async def on_submit(self, i: discord.Interaction):
         ok, text = ann_decision(i.user, bot.store.cfg(i.guild_id), "embed")   # заморозка могла включиться за время ввода
         if not ok:
-            return await i.response.send_message(text, ephemeral=True)
+            return await say(i, text, ephemeral=True)
         colour, image = str(self.colour).strip(), str(self.image).strip()
         if colour and not _hex_ok(colour):
-            return await i.response.send_message("❌ Цвет должен быть в формате #RRGGBB.", ephemeral=True)
+            return await say(i, "❌ Цвет должен быть в формате #RRGGBB.", ephemeral=True)
         if image and not image.startswith(("http://", "https://")):
-            return await i.response.send_message("❌ Ссылка на картинку должна начинаться с http(s)://", ephemeral=True)
+            return await say(i, "❌ Ссылка на картинку должна начинаться с http(s)://", ephemeral=True)
         cfg = bot.store.cfg(i.guild_id)
         cfg["embed_title"] = str(self.e_title).strip()
         cfg["embed_intro"] = str(self.intro).strip()
@@ -1286,7 +1416,7 @@ class EmbedModal(discord.ui.Modal, title="Оформление объявлен�
         bot.store.save()
         await audit(i.guild, cfg, i.user.id, "settings", "Изменено оформление объявления (`/ann embed`)",
                     is_creator(i.user) and not ann_decision(i.user, cfg, "embed", False)[0])
-        await i.response.send_message("✅ Оформление сохранено. Проверьте: `/ann preview`", ephemeral=True)
+        await say(i, "✅ Оформление сохранено. Проверьте: `/ann preview`", ephemeral=True)
 
 
 class RulesModal(discord.ui.Modal, title="Тексты условий"):
@@ -1307,13 +1437,13 @@ class RulesModal(discord.ui.Modal, title="Тексты условий"):
         cfg = bot.store.cfg(i.guild_id)
         ok, text = ann_decision(i.user, cfg, "rules")
         if not ok:
-            return await i.response.send_message(text, ephemeral=True)
+            return await say(i, text, ephemeral=True)
         cfg["rules"] = {"warn1": str(self.warn1).strip(), "warn2": str(self.warn2).strip(),
                         "nopromo": str(self.nopromo).strip()}
         bot.store.save()
         await audit(i.guild, cfg, i.user.id, "settings", "Изменены тексты условий (`/ann rules`)",
                     is_creator(i.user) and not ann_decision(i.user, cfg, "rules", False)[0])
-        await i.response.send_message("✅ Тексты сохранены. Проверьте: `/ann preview`", ephemeral=True)
+        await say(i, "✅ Тексты сохранены. Проверьте: `/ann preview`", ephemeral=True)
 
 
 @ann.command(name="embed", description="Оформление: заголовок, вступление, цвет, подпись, картинка")
@@ -1334,7 +1464,7 @@ async def cmd_ping_role(i: discord.Interaction, role: discord.Role, enabled: boo
     if not enabled and role.id in lst:
         lst.remove(role.id)
     bot.store.save()
-    await i.response.send_message(f"✅ {role.mention}: {'пингуется' if enabled else 'не пингуется'}",
+    await say(i, f"✅ {role.mention}: {'пингуется' if enabled else 'не пингуется'}",
                                   ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -1343,7 +1473,7 @@ async def cmd_ping_role(i: discord.Interaction, role: discord.Role, enabled: boo
 async def cmd_fallback(i: discord.Interaction, field: app_commands.Choice[str], text: app_commands.Range[str, 1, 200]):
     bot.store.cfg(i.guild_id)["fallbacks"][field.value] = text
     bot.store.save()
-    await i.response.send_message(f"✅ «{field.name}» по умолчанию: {text}", ephemeral=True)
+    await say(i, f"✅ «{field.name}» по умолчанию: {text}", ephemeral=True)
 
 
 # ── Доступ: по одной команде на каждое действие ──
@@ -1363,7 +1493,7 @@ def _make_access_command(action: str, label: str):
         await audit(i.guild, cfg, i.user.id, "access",
                     f"{label}: {target.mention} — {'доступ выдан' if enabled else 'доступ убран'}",
                     is_creator(i.user) and not ann_decision(i.user, cfg, f"access_{action}", False)[0])
-        await i.response.send_message(
+        await say(i, 
             f"✅ **{label}**\n{target.mention}: {'доступ выдан' if enabled else 'доступ убран'}\n"
             f"Сейчас имеют доступ: {format_access(acc)}",
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
@@ -1382,7 +1512,7 @@ async def cmd_access_clear(i: discord.Interaction, action: app_commands.Choice[s
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "access", f"{action.name}: список доступа очищен",
                 is_creator(i.user) and not ann_decision(i.user, cfg, "access_clear", False)[0])
-    await i.response.send_message(f"✅ **{action.name}**: список очищен, доступ только у администраторов.",
+    await say(i, f"✅ **{action.name}**: список очищен, доступ только у администраторов.",
                                   ephemeral=True)
 
 
@@ -1390,26 +1520,25 @@ async def cmd_access_clear(i: discord.Interaction, action: app_commands.Choice[s
 async def cmd_use_unfixed(i: discord.Interaction, enabled: bool):
     bot.store.cfg(i.guild_id)["use_unfixed"] = enabled
     bot.store.save()
-    await i.response.send_message(f"✅ {'Да' if enabled else 'Нет'}", ephemeral=True)
+    await say(i, f"✅ {'Да' if enabled else 'Нет'}", ephemeral=True)
 
 
 @ann.command(name="collect_ping", description="Пинговать тех, кто вносит данные, при создании сбора")
 async def cmd_collect_ping(i: discord.Interaction, enabled: bool):
     bot.store.cfg(i.guild_id)["collect_ping"] = enabled
     bot.store.save()
-    await i.response.send_message(f"✅ {'Да' if enabled else 'Нет'}", ephemeral=True)
+    await say(i, f"✅ {'Да' if enabled else 'Нет'}", ephemeral=True)
 
 
 @ann.command(name="status", description="Все настройки, права доступа и текущее состояние")
 async def cmd_status(i: discord.Interaction):
-    await i.response.send_message(embed=build_status(bot.store.cfg(i.guild_id), i.guild_id), ephemeral=True)
+    await say(i, embed=build_status(bot.store.cfg(i.guild_id), i.guild_id), ephemeral=True)
 
 
 @ann.command(name="preview", description="Показать объявление с текущими данными (только вам)")
 async def cmd_preview(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
-    content, embed = build_announcement(cfg, cfg["state"] if cfg["state"] else None)
-    await i.response.send_message(content, embed=embed, ephemeral=True,
+    await say(i, **announcement_message(cfg, cfg["state"], i.guild), ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -1439,27 +1568,27 @@ async def cmd_skip(i: discord.Interaction, cancel: bool = False):
     active = bool(cfg["skip"]) and cfg["skip"] >= datetime.now(ZoneInfo(cfg["tz"])).date().isoformat()
     if cancel:
         if not active or cfg["skip"] != nxt.date().isoformat() and cfg["last_announce"] != nxt.isoformat():
-            return await i.response.send_message("ℹ️ Отменять нечего: пропуск не назначен.", ephemeral=True)
+            return await say(i, "ℹ️ Отменять нечего: пропуск не назначен.", ephemeral=True)
         day = datetime.fromisoformat(cfg["skip"]).date()
         skipped = ann_at(cfg, day)
         cfg["skip"] = None
         bot.store.save()
         await i.response.defer(ephemeral=True)
         await move_collect(i.guild, cfg, ann_at(cfg, day + timedelta(days=7)), skipped)
-        return await i.followup.send(f"✅ Пропуск отменён, объявление <t:{int(skipped.timestamp())}:F> выйдет.",
+        return await follow(i, f"✅ Пропуск отменён, объявление <t:{int(skipped.timestamp())}:F> выйдет.",
                                      ephemeral=True)
     target = nxt
     if cfg["last_announce"] == nxt.isoformat():          # ближайшее уже отправлено досрочно
         target = ann_at(cfg, nxt.date() + timedelta(days=7))
     if active and cfg["skip"] == target.date().isoformat():
-        return await i.response.send_message("ℹ️ Это объявление уже пропускается. Отменить: `/ann skip cancel:True`.",
+        return await say(i, "ℹ️ Это объявление уже пропускается. Отменить: `/ann skip cancel:True`.",
                                              ephemeral=True)
     after = ann_at(cfg, target.date() + timedelta(days=7))
     cfg["skip"] = target.date().isoformat()
     bot.store.save()
     await i.response.defer(ephemeral=True)
     moved = await move_collect(i.guild, cfg, target, after)
-    await i.followup.send(
+    await follow(i, 
         f"⏭ Объявление <t:{int(target.timestamp())}:F> пропущено. Следующее: <t:{int(after.timestamp())}:F>."
         + ("\nВнесённые данные перенесены на следующее объявление." if moved else ""), ephemeral=True)
 
@@ -1469,12 +1598,12 @@ async def cmd_skip(i: discord.Interaction, cancel: bool = False):
 async def cmd_remind(i: discord.Interaction, minutes: app_commands.Range[int, 0, 10080]):
     cfg = bot.store.cfg(i.guild_id)
     if minutes and minutes >= cfg["lead"]:
-        return await i.response.send_message(
+        return await say(i, 
             f"❌ Сбор создаётся за {cfg['lead']} мин. до объявления, напоминание должно быть позже: "
             "укажите меньшее число или увеличьте `lead` в `/ann schedule`.", ephemeral=True)
     cfg["remind"] = minutes
     bot.store.save()
-    await i.response.send_message(
+    await say(i, 
         f"✅ Напомню за {minutes} мин. до объявления, если списки не зафиксированы." if minutes
         else "✅ Напоминание выключено.", ephemeral=True)
 
@@ -1485,18 +1614,18 @@ async def cmd_remind(i: discord.Interaction, minutes: app_commands.Range[int, 0,
 async def cmd_send_collect(i: discord.Interaction, force: bool = False):
     cfg = bot.store.cfg(i.guild_id)
     if not has_access(i.user, cfg, "send_collect"):
-        return await i.response.send_message(deny_text("send_collect", cfg), ephemeral=True)
+        return await say(i, deny_text("send_collect", cfg), ephemeral=True)
     await i.response.defer(ephemeral=True)
-    await i.followup.send(await do_send_collect(i.guild, cfg, force, i.user), ephemeral=True)
+    await follow(i, await do_send_collect(i.guild, cfg, force, i.user), ephemeral=True)
 
 
 @ann.command(name="send_announce", description="Досрочно отправить объявление")
 async def cmd_send_announce(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not has_access(i.user, cfg, "send_announce"):
-        return await i.response.send_message(deny_text("send_announce", cfg), ephemeral=True)
+        return await say(i, deny_text("send_announce", cfg), ephemeral=True)
     await i.response.defer(ephemeral=True)
-    await i.followup.send(await do_send_announce(i.guild, cfg, i.user), ephemeral=True)
+    await follow(i, await do_send_announce(i.guild, cfg, i.user), ephemeral=True)
 
 
 @ann.command(name="panel", description="Опубликовать панель с кнопками досрочной отправки")
@@ -1512,10 +1641,10 @@ async def cmd_panel(i: discord.Interaction, channel: Optional[discord.TextChanne
                      "Кнопки отправки работают только у тех, кому выдан доступ."),
         colour=discord.Colour.blurple())
     try:
-        await ch.send(embed=e, view=PanelView())
+        await ch.send(embed=polish(e, i.guild_id), view=PanelView())
     except discord.HTTPException as ex:
-        return await i.response.send_message(f"❌ Не удалось отправить панель: {ex}", ephemeral=True)
-    await i.response.send_message(f"✅ Панель опубликована в {ch.mention}", ephemeral=True)
+        return await say(i, f"❌ Не удалось отправить панель: {ex}", ephemeral=True)
+    await say(i, f"✅ Панель опубликована в {ch.mention}", ephemeral=True)
 
 
 @ann.command(name="resync", description="Диагностика: обновить команды бота на сервере и показать, что зарегистрировано")
@@ -1527,13 +1656,13 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
     guild, remote = i.guild, False
     if server_id and server_id.strip() != str(i.guild_id):
         if not is_creator(i.user):
-            return await i.followup.send("🚫 Обновить команды на другом сервере по ID может только создатель бота"
+            return await follow(i, "🚫 Обновить команды на другом сервере по ID может только создатель бота"
                                          + (" и его команда." if team_mode_on() and bot.team_ids else "."), ephemeral=True)
         if not server_id.strip().isdigit():
-            return await i.followup.send("❌ Выберите сервер из списка (или впишите его ID цифрами).", ephemeral=True)
+            return await follow(i, "❌ Выберите сервер из списка (или впишите его ID цифрами).", ephemeral=True)
         guild, remote = bot.get_guild(int(server_id.strip())), True
         if guild is None:
-            return await i.followup.send("❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
+            return await follow(i, "❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
 
     def describe(cmds) -> str:
         parts = []
@@ -1546,7 +1675,7 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
     try:
         bot.tree.copy_global_to(guild=guild)
         synced = await bot.tree.sync(guild=guild)
-        bot.cmd_ids.update({c.name: c.id for c in synced})
+        bot.guild_cmd_ids[guild.id] = {c.name: c.id for c in synced}
         lines.append(f"✅ Команды на сервере «{guild.name}» обновлены:\n{describe(synced)}")
         if remote:
             await audit(guild, bot.store.cfg(guild.id), i.user.id, "settings",
@@ -1568,7 +1697,7 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
             lines.append(f"❌ Не удалось удалить глобальные команды: {e}")
     else:
         lines.append("Если команды теперь показываются дважды, выполните `/ann resync clear_global:True`.")
-    await i.followup.send("\n\n".join(lines)[:2000], ephemeral=True)
+    await follow(i, "\n\n".join(lines)[:2000], ephemeral=True)
 
 
 # ───────────────────────────── списки составов (/roster) ─────────────────────────────
@@ -1803,9 +1932,9 @@ async def roster_flow(i: discord.Interaction, roster_text: str, action: str, mut
     cfg = bot.store.cfg(i.guild_id)
     key, r = get_roster(cfg, roster_text)
     if not r:
-        return await i.response.send_message("❌ Список не найден. Выберите его из подсказок.", ephemeral=True)
+        return await say(i, "❌ Список не найден. Выберите его из подсказок.", ephemeral=True)
     if not roster_access_ok(i.user, cfg, r, action):
-        return await i.response.send_message(f"🚫 У вас нет доступа к действию: **{ROSTER_ACTIONS[action]}**.{freeze_hint(cfg)}",
+        return await say(i, f"🚫 У вас нет доступа к действию: **{ROSTER_ACTIONS[action]}**.{freeze_hint(cfg)}",
                                              ephemeral=True)
     await i.response.defer(ephemeral=True)
     try:
@@ -1813,11 +1942,11 @@ async def roster_flow(i: discord.Interaction, roster_text: str, action: str, mut
         text = mutator(new)
         commit_roster(cfg, key, new)
     except RosterError as e:
-        return await i.followup.send(f"❌ {e}", ephemeral=True)
+        return await follow(i, f"❌ {e}", ephemeral=True)
     await audit(i.guild, cfg, i.user.id, "roster", f"[{r['name']}] {text}",
                 is_creator(i.user) and not roster_access_ok(i.user, cfg, r, action, creator=False))
     status = await refresh_roster(i.guild, cfg, key)
-    await i.followup.send(f"{text}\n{status}".strip(), ephemeral=True,
+    await follow(i, f"{text}\n{status}".strip(), ephemeral=True,
                           allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -1832,15 +1961,15 @@ class ConfirmView(discord.ui.View):
     @discord.ui.button(label="Да, подтверждаю", emoji="✅", style=discord.ButtonStyle.danger)
     async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.user_id:
-            return await interaction.response.send_message("Это подтверждение не для вас.", ephemeral=True)
+            return await say(interaction, "Это подтверждение не для вас.", ephemeral=True)
         if self.recheck and (denied := self.recheck(interaction)):
-            return await interaction.response.edit_message(content=denied, view=None)
-        await interaction.response.edit_message(content="⏳ Выполняю…", view=None)
-        await interaction.edit_original_response(content=await self.action())
+            return await redraw(interaction, content=denied, view=None)
+        await redraw(interaction, content="⏳ Выполняю…", view=None)
+        await rewrite(interaction, content=await self.action())
 
     @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
     async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Отменено.", view=None)
+        await redraw(interaction, content="Отменено.", view=None)
 
 
 rg = app_commands.Group(name="roster", description="Списки составов", guild_only=True)
@@ -1856,18 +1985,18 @@ def _clean(v: Optional[str]) -> Optional[str]:
 @app_commands.describe(name="Название списка, например «Основной состав»")
 async def cmd_r_create(i: discord.Interaction, name: app_commands.Range[str, 1, 50]):
     if (err := manager_only(i)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     cfg = bot.store.cfg(i.guild_id)
     if len(cfg["rosters"]) >= MAX_ROSTERS:
-        return await i.response.send_message(f"❌ Максимум списков: {MAX_ROSTERS}.", ephemeral=True)
+        return await say(i, f"❌ Максимум списков: {MAX_ROSTERS}.", ephemeral=True)
     if get_roster(cfg, name)[1]:
-        return await i.response.send_message("❌ Список с таким названием уже есть.", ephemeral=True)
+        return await say(i, "❌ Список с таким названием уже есть.", ephemeral=True)
     key = slugify(name, cfg["rosters"])
     cfg["rosters"][key] = new_roster(name.strip())
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "roster", f"Создан список «{name.strip()}»",
                 is_creator(i.user) and not can_manage_rosters(i.user, cfg, creator=False))
-    await i.response.send_message(
+    await say(i, 
         f"✅ Список **{name.strip()}** создан.\nДальше: `/roster section_add` (секции), `/roster add` (участники), "
         "`/roster access` (кто может вносить и публиковать), `/roster publish` (отправить в канал).", ephemeral=True)
 
@@ -1876,11 +2005,11 @@ async def cmd_r_create(i: discord.Interaction, name: app_commands.Range[str, 1, 
 @app_commands.autocomplete(roster=roster_ac)
 async def cmd_r_delete(i: discord.Interaction, roster: str):
     if (err := manager_only(i)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     cfg = bot.store.cfg(i.guild_id)
     key, r = get_roster(cfg, roster)
     if not r:
-        return await i.response.send_message("❌ Список не найден.", ephemeral=True)
+        return await say(i, "❌ Список не найден.", ephemeral=True)
 
     async def do():
         cur = cfg["rosters"].pop(key, None)
@@ -1896,7 +2025,7 @@ async def cmd_r_delete(i: discord.Interaction, roster: str):
                     is_creator(i.user) and not can_manage_rosters(i.user, cfg, creator=False))
         return f"✅ Список **{r['name']}** удалён."
     total = sum(len(x["entries"]) for x in r["sections"])
-    await i.response.send_message(
+    await say(i, 
         f"Удалить список **{r['name']}** ({total} записей){' и его сообщение в канале' if r['message_id'] else ''}? "
         "Это нельзя отменить.", view=ConfirmView(i.user.id, do, recheck=manager_only), ephemeral=True)
 
@@ -1911,7 +2040,7 @@ async def cmd_r_list(i: discord.Interaction):
         total = sum(len(x["entries"]) for x in r["sections"])
         pub = f"[📌 опубликован]({roster_link(i.guild_id, r)})" if r["message_id"] else "не опубликован"
         rows.append(f"**{r['name']}** — секций: {len(r['sections'])}, записей: {total}, {pub}")
-    await i.response.send_message("\n".join(rows) or "Нет доступных вам списков.", ephemeral=True,
+    await say(i, "\n".join(rows) or "Нет доступных вам списков.", ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -1921,9 +2050,9 @@ async def cmd_r_info(i: discord.Interaction, roster: str):
     cfg = bot.store.cfg(i.guild_id)
     key, r = get_roster(cfg, roster)
     if not r:
-        return await i.response.send_message("❌ Список не найден.", ephemeral=True)
+        return await say(i, "❌ Список не найден.", ephemeral=True)
     if not roster_can_view(i.user, cfg, r):
-        return await i.response.send_message("🚫 У вас нет доступа к этому списку.", ephemeral=True)
+        return await say(i, "🚫 У вас нет доступа к этому списку.", ephemeral=True)
     e = discord.Embed(title=f"📚 {r['name']}", colour=discord.Colour.blurple())
     secs = "\n".join(f"• {x['title']} — {len(x['entries'])} чел." for x in r["sections"]) or "нет секций"
     e.add_field(name="Секции", value=secs[:1024], inline=False)
@@ -1933,7 +2062,7 @@ async def cmd_r_info(i: discord.Interaction, roster: str):
     for a, label in ROSTER_ACTIONS.items():
         e.add_field(name=f"🔐 {label}", value=format_access(r["access"][a])[:1024], inline=False)
     e.set_footer(text="Управляющие (Администратор / Управление сервером) имеют доступ ко всему.")
-    await i.response.send_message(embed=e, ephemeral=True)
+    await say(i, embed=e, ephemeral=True)
 
 
 @rg.command(name="preview", description="Показать, как выглядит список (только вам)")
@@ -1942,10 +2071,10 @@ async def cmd_r_preview(i: discord.Interaction, roster: str):
     cfg = bot.store.cfg(i.guild_id)
     _, r = get_roster(cfg, roster)
     if not r:
-        return await i.response.send_message("❌ Список не найден.", ephemeral=True)
+        return await say(i, "❌ Список не найден.", ephemeral=True)
     if not roster_can_view(i.user, cfg, r):
-        return await i.response.send_message("🚫 У вас нет доступа к этому списку.", ephemeral=True)
-    await i.response.send_message(embed=render_roster(r), ephemeral=True)
+        return await say(i, "🚫 У вас нет доступа к этому списку.", ephemeral=True)
+    await say(i, embed=render_roster(r), ephemeral=True)
 
 
 class RosterStyleModal(discord.ui.Modal, title="Оформление списка"):
@@ -1966,13 +2095,13 @@ class RosterStyleModal(discord.ui.Modal, title="Оформление списк�
     async def on_submit(self, i: discord.Interaction):
         cfg = bot.store.cfg(i.guild_id)
         if (err := manager_only(i)):   # заморозка могла включиться, пока окно было открыто
-            return await i.response.send_message(err, ephemeral=True)
+            return await say(i, err, ephemeral=True)
         r = cfg["rosters"].get(self.key)
         if not r:
-            return await i.response.send_message("❌ Список уже удалён.", ephemeral=True)
+            return await say(i, "❌ Список уже удалён.", ephemeral=True)
         colour = str(self.colour).strip()
         if colour and not _hex_ok(colour):
-            return await i.response.send_message("❌ Цвет должен быть в формате #RRGGBB.", ephemeral=True)
+            return await say(i, "❌ Цвет должен быть в формате #RRGGBB.", ephemeral=True)
         await i.response.defer(ephemeral=True)
         new = copy.deepcopy(r)
         new["title"], new["intro"], new["outro"] = str(self.r_title).strip(), str(self.intro).strip(), str(self.outro).strip()
@@ -1981,21 +2110,21 @@ class RosterStyleModal(discord.ui.Modal, title="Оформление списк�
         try:
             commit_roster(cfg, self.key, new)
         except RosterError as e:
-            return await i.followup.send(f"❌ {e}", ephemeral=True)
+            return await follow(i, f"❌ {e}", ephemeral=True)
         await audit(i.guild, cfg, i.user.id, "roster", f"[{new['name']}] Изменено оформление списка",
                     is_creator(i.user) and not can_manage_rosters(i.user, cfg, creator=False))
         status = await refresh_roster(i.guild, cfg, self.key)
-        await i.followup.send(f"✅ Оформление сохранено.\n{status}".strip(), ephemeral=True)
+        await follow(i, f"✅ Оформление сохранено.\n{status}".strip(), ephemeral=True)
 
 
 @rg.command(name="style", description="Оформление: заголовок, текст над/под списком, цвет, подпись")
 @app_commands.autocomplete(roster=roster_ac)
 async def cmd_r_style(i: discord.Interaction, roster: str):
     if (err := manager_only(i)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     key, r = get_roster(bot.store.cfg(i.guild_id), roster)
     if not r:
-        return await i.response.send_message("❌ Список не найден.", ephemeral=True)
+        return await say(i, "❌ Список не найден.", ephemeral=True)
     await i.response.send_modal(RosterStyleModal(key, r))
 
 
@@ -2007,11 +2136,11 @@ async def cmd_r_style(i: discord.Interaction, roster: str):
 async def cmd_r_access(i: discord.Interaction, roster: str, action: app_commands.Choice[str],
                        target: Union[discord.Member, discord.Role], enabled: bool = True):
     if (err := manager_only(i)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     cfg = bot.store.cfg(i.guild_id)
     key, r = get_roster(cfg, roster)
     if not r:
-        return await i.response.send_message("❌ Список не найден.", ephemeral=True)
+        return await say(i, "❌ Список не найден.", ephemeral=True)
     acc = r["access"][action.value]
     lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
     if enabled and target.id not in lst:
@@ -2022,7 +2151,7 @@ async def cmd_r_access(i: discord.Interaction, roster: str, action: app_commands
     await audit(i.guild, cfg, i.user.id, "access",
                 f"[{r['name']}] {action.name}: {target.mention} — {'доступ выдан' if enabled else 'доступ убран'}",
                 is_creator(i.user) and not can_manage_rosters(i.user, cfg, creator=False))
-    await i.response.send_message(
+    await say(i, 
         f"✅ **{r['name']}** · {action.name}\n{target.mention}: {'доступ выдан' if enabled else 'доступ убран'}\n"
         f"Сейчас имеют доступ: {format_access(acc)}", ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none())
@@ -2033,7 +2162,7 @@ async def cmd_r_access(i: discord.Interaction, roster: str, action: app_commands
 async def cmd_r_manage_access(i: discord.Interaction, target: Union[discord.Member, discord.Role],
                               enabled: bool = True):
     if (err := manager_only(i)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     cfg = bot.store.cfg(i.guild_id)
     acc = cfg["freeze"]["roster_manage"]
     lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
@@ -2046,7 +2175,7 @@ async def cmd_r_manage_access(i: discord.Interaction, target: Union[discord.Memb
                 f"Управление списками составов при заморозке: {target.mention} — "
                 f"{'доступ выдан' if enabled else 'доступ убран'}",
                 is_creator(i.user) and not can_manage_rosters(i.user, cfg, creator=False))
-    await i.response.send_message(
+    await say(i, 
         f"✅ {target.mention}: {'доступ выдан' if enabled else 'доступ убран'}.\n"
         f"Управление списками при заморозке: {format_explicit(acc)}\n"
         "ℹ️ В обычном режиме это право есть у администраторов и «Управление сервером», список нужен только на время "
@@ -2186,23 +2315,23 @@ async def cmd_r_publish(i: discord.Interaction, roster: str, channel: Optional[d
     cfg = bot.store.cfg(i.guild_id)
     key, r = get_roster(cfg, roster)
     if not r:
-        return await i.response.send_message("❌ Список не найден. Выберите его из подсказок.", ephemeral=True)
+        return await say(i, "❌ Список не найден. Выберите его из подсказок.", ephemeral=True)
     if not roster_access_ok(i.user, cfg, r, "publish"):
-        return await i.response.send_message(f"🚫 У вас нет доступа к действию: **{ROSTER_ACTIONS['publish']}**.{freeze_hint(cfg)}",
+        return await say(i, f"🚫 У вас нет доступа к действию: **{ROSTER_ACTIONS['publish']}**.{freeze_hint(cfg)}",
                                              ephemeral=True)
     await i.response.defer(ephemeral=True)
     try:
         result = await publish_roster(i.guild, cfg, key, channel, resend)
         await audit(i.guild, cfg, i.user.id, "publish", f"[{r['name']}] Список опубликован/обновлён в канале",
                     is_creator(i.user) and not roster_access_ok(i.user, cfg, r, "publish", creator=False))
-        await i.followup.send(result, ephemeral=True)
+        await follow(i, result, ephemeral=True)
     except RosterError as e:
-        await i.followup.send(f"❌ {e}", ephemeral=True)
+        await follow(i, f"❌ {e}", ephemeral=True)
     except discord.Forbidden:
-        await i.followup.send("❌ У бота нет прав в этом канале (нужны «Просмотр канала», «Отправка сообщений», "
+        await follow(i, "❌ У бота нет прав в этом канале (нужны «Просмотр канала», «Отправка сообщений», "
                               "«Встраивание ссылок»).", ephemeral=True)
     except discord.HTTPException as e:
-        await i.followup.send(f"❌ Не удалось отправить: {e}", ephemeral=True)
+        await follow(i, f"❌ Не удалось отправить: {e}", ephemeral=True)
 
 
 @rg.command(name="unpublish", description="Убрать опубликованное сообщение списка (сам список сохраняется)")
@@ -2211,12 +2340,12 @@ async def cmd_r_unpublish(i: discord.Interaction, roster: str):
     cfg = bot.store.cfg(i.guild_id)
     key, r = get_roster(cfg, roster)
     if not r:
-        return await i.response.send_message("❌ Список не найден.", ephemeral=True)
+        return await say(i, "❌ Список не найден.", ephemeral=True)
     if not roster_access_ok(i.user, cfg, r, "publish"):
-        return await i.response.send_message(f"🚫 У вас нет доступа к действию: **{ROSTER_ACTIONS['publish']}**.{freeze_hint(cfg)}",
+        return await say(i, f"🚫 У вас нет доступа к действию: **{ROSTER_ACTIONS['publish']}**.{freeze_hint(cfg)}",
                                              ephemeral=True)
     if not r["message_id"]:
-        return await i.response.send_message("ℹ️ Список не опубликован.", ephemeral=True)
+        return await say(i, "ℹ️ Список не опубликован.", ephemeral=True)
     await i.response.defer(ephemeral=True)
     try:
         pm = await roster_message(i.guild, r)
@@ -2228,7 +2357,7 @@ async def cmd_r_unpublish(i: discord.Interaction, roster: str):
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "publish", f"[{r['name']}] Сообщение списка убрано из канала",
                 is_creator(i.user) and not roster_access_ok(i.user, cfg, r, "publish", creator=False))
-    await i.followup.send("✅ Сообщение убрано. Список сохранён, опубликовать снова: `/roster publish`.", ephemeral=True)
+    await follow(i, "✅ Сообщение убрано. Список сохранён, опубликовать снова: `/roster publish`.", ephemeral=True)
 
 
 # ───────────────────────────── режим заморозки (/freeze) ─────────────────────────────
@@ -2266,14 +2395,14 @@ async def cmd_fz_on(i: discord.Interaction, reason: Optional[app_commands.Range[
     cfg = bot.store.cfg(i.guild_id)
     controller = is_freeze_controller(i.user, cfg)
     if not (controller or i.user.guild_permissions.administrator):
-        return await i.response.send_message("🚫 Включить заморозку могут администраторы и те, кто может её снимать.",
+        return await say(i, "🚫 Включить заморозку могут администраторы и те, кто может её снимать.",
                                              ephemeral=True)
     secs = None
     if duration:
         try:
             secs = parse_duration(duration)
         except ValueError:
-            return await i.response.send_message(
+            return await say(i, 
                 "❌ Неверный срок. Примеры: `30m`, `12h`, `2d`, `1d12h` (от 5 минут до 30 дней).", ephemeral=True)
     fr = cfg["freeze"]
     now = int(datetime.now().timestamp())
@@ -2281,7 +2410,7 @@ async def cmd_fz_on(i: discord.Interaction, reason: Optional[app_commands.Range[
                                            or i.user.guild_permissions.administrator)
     if frozen(cfg):
         if not controller or not (secs or reason):
-            return await i.response.send_message("ℹ️ Заморозка уже включена.", ephemeral=True)
+            return await say(i, "ℹ️ Заморозка уже включена.", ephemeral=True)
         if secs:
             fr["until"] = now + secs
         if reason:
@@ -2290,7 +2419,7 @@ async def cmd_fz_on(i: discord.Interaction, reason: Optional[app_commands.Range[
         await audit(i.guild, cfg, i.user.id, "freeze",
                     "Изменены параметры заморозки" + (f": срок до <t:{fr['until']}:f>" if secs else "")
                     + (f", причина: {fr['reason']}" if reason else ""), override)
-        return await i.response.send_message("🔒 Параметры заморозки обновлены.", ephemeral=True)
+        return await say(i, "🔒 Параметры заморозки обновлены.", ephemeral=True)
     fr.update(enabled=True, by=i.user.id, since=now, reason=(reason or "").strip(), until=(now + secs) if secs else None)
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "freeze",
@@ -2298,7 +2427,7 @@ async def cmd_fz_on(i: discord.Interaction, reason: Optional[app_commands.Range[
                 + (f". Причина: {fr['reason']}" if fr["reason"] else ""), override)
     note = "" if controller else ("\n⚠️ Вы не можете снимать заморозку (это могут "
                                   f"{exempt_who(cfg)} и «контролёры» из `/freeze control`).")
-    await i.response.send_message(
+    await say(i, 
         "🔒 **Заморозка включена"
         + (f" до <t:{fr['until']}:f>" if secs else "") + ".** Теперь изменения доступны только тем, кому доступ выдан "
         "отдельно. Плановые сбор и объявление по расписанию продолжают работать." + note, ephemeral=True)
@@ -2308,16 +2437,16 @@ async def cmd_fz_on(i: discord.Interaction, reason: Optional[app_commands.Range[
 async def cmd_fz_off(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not is_freeze_controller(i.user, cfg):
-        return await i.response.send_message(
+        return await say(i, 
             f"🚫 Выключить заморозку могут только {exempt_who(cfg)} и те, кого добавили командой `/freeze control`.",
             ephemeral=True)
     if not frozen(cfg):
-        return await i.response.send_message("ℹ️ Заморозка не включена.", ephemeral=True)
+        return await say(i, "ℹ️ Заморозка не включена.", ephemeral=True)
     cfg["freeze"].update(enabled=False, by=None, since=None, reason="", until=None)
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "freeze", "Заморозка выключена",
                 is_creator(i.user) and not is_freeze_controller(i.user, cfg, False))
-    await i.response.send_message("🔓 Заморозка выключена. Права вернулись в обычный режим.", ephemeral=True)
+    await say(i, "🔓 Заморозка выключена. Права вернулись в обычный режим.", ephemeral=True)
 
 
 @fz.command(name="control", description="Кто может выключать заморозку и менять настройки при ней")
@@ -2326,7 +2455,7 @@ async def cmd_fz_control(i: discord.Interaction, target: Union[discord.Member, d
     cfg = bot.store.cfg(i.guild_id)
     allowed = is_freeze_controller(i.user, cfg) or (not frozen(cfg) and i.user.guild_permissions.administrator)
     if not allowed:
-        return await i.response.send_message(
+        return await say(i, 
             f"🚫 Менять этот список могут {exempt_who(cfg)}, «контролёры», а вне заморозки — ещё и администраторы.",
             ephemeral=True)
     acc = cfg["freeze"]["control"]
@@ -2340,7 +2469,7 @@ async def cmd_fz_control(i: discord.Interaction, target: Union[discord.Member, d
                 f"{'добавлен' if enabled else 'убран'}",
                 is_creator(i.user) and not (is_freeze_controller(i.user, cfg, False)
                                             or (not frozen(cfg) and i.user.guild_permissions.administrator)))
-    await i.response.send_message(
+    await say(i, 
         f"✅ {target.mention}: {'добавлен' if enabled else 'убран'}.\nСейчас, кроме {exempt_who(cfg)}: "
         f"{format_explicit(acc)}", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
@@ -2349,7 +2478,7 @@ async def cmd_fz_control(i: discord.Interaction, target: Union[discord.Member, d
 async def cmd_fz_status(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not (is_manager(i.user) or is_freeze_controller(i.user, cfg)):
-        return await i.response.send_message("🚫 Нужны права «Управление сервером» или доступ «контролёра».",
+        return await say(i, "🚫 Нужны права «Управление сервером» или доступ «контролёра».",
                                              ephemeral=True)
     fr = cfg["freeze"]
     if fr["enabled"]:
@@ -2373,7 +2502,7 @@ async def cmd_fz_status(i: discord.Interaction):
             f"{format_explicit(r['access']['publish'])}" for r in cfg["rosters"].values()]
     e.add_field(name="Списки составов (доступ к каждому)", value="\n".join(rows)[:1024] or "списков нет", inline=False)
     e.set_footer(text="При заморозке доступ есть только у тех, кто назван выше. Администраторы — не исключение.")
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @tasks.loop(seconds=30)
@@ -2529,7 +2658,7 @@ class CreatorGroup(app_commands.Group):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if is_creator(interaction.user):
             return True
-        await interaction.response.send_message(
+        await say(interaction, 
             "🚫 Эти команды доступны только создателю бота" + (" и его команде" if team_mode_on() and bot.team_ids else "")
             + ".", ephemeral=True)
         return False
@@ -2551,7 +2680,7 @@ def target_guild(i: discord.Interaction, server_id: Optional[str]) -> Optional[d
 async def cmd_c_immunity(i: discord.Interaction, enabled: bool, server_id: Optional[str] = None):
     guild = target_guild(i, server_id)
     if guild is None:
-        return await i.response.send_message("❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
+        return await say(i, "❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
     cfg = bot.store.cfg(guild.id)
     cfg["owner_immunity"] = enabled
     bot.store.save()
@@ -2566,14 +2695,14 @@ async def cmd_c_immunity(i: discord.Interaction, enabled: bool, server_id: Optio
                  "а выключать заморозку он сможет, только если добавлен в `/freeze control`.")
         if frozen(cfg) and not (cfg["freeze"]["control"]["users"] or cfg["freeze"]["control"]["roles"]):
             text += "\n⚠️ Сейчас на сервере включена заморозка и «контролёров» нет, выключить её сможете только вы."
-    await i.response.send_message(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @cg.command(name="team_mode", description="Распространять ли безграничные права создателя на всю команду разработчиков")
 @app_commands.describe(enabled="Да — вся команда как создатель (по умолчанию); нет — только основной создатель")
 async def cmd_c_team(i: discord.Interaction, enabled: bool):
     if not is_primary(i.user):
-        return await i.response.send_message("🚫 Переключать режим команды может только основной создатель бота "
+        return await say(i, "🚫 Переключать режим команды может только основной создатель бота "
                                              "(владелец приложения или команды).", ephemeral=True)
     bot.store.glob["team_mode"] = enabled
     bot.store.save()
@@ -2583,7 +2712,7 @@ async def cmd_c_team(i: discord.Interaction, enabled: bool):
                 True)
     members = " ".join(f"<@{m}>" for m in sorted(bot.team_ids)) or "нет"
     note = "" if bot.team_ids else "\nℹ️ Бот создан не командой (или в ней нет других участников): пока это ни на что не влияет."
-    await i.response.send_message(
+    await say(i, 
         f"✅ Режим команды **{'включён' if enabled else 'выключен'}**.\nУчастники команды"
         f"{' «' + bot.team_name + '»' if bot.team_name else ''}: {members}{note}",
         ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
@@ -2612,7 +2741,7 @@ async def cmd_c_servers(i: discord.Interaction):
                       colour=discord.Colour.blurple())
     e.set_footer(text="Для удалённых действий: /creator unfreeze, /creator owner_immunity (параметр server_id), "
                       "/audit recent (параметр server_id)")
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @cg.command(name="unfreeze", description="Принудительно выключить заморозку на любом сервере")
@@ -2621,14 +2750,14 @@ async def cmd_c_servers(i: discord.Interaction):
 async def cmd_c_unfreeze(i: discord.Interaction, server_id: Optional[str] = None):
     guild = target_guild(i, server_id)
     if guild is None:
-        return await i.response.send_message("❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
+        return await say(i, "❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
     cfg = bot.store.cfg(guild.id)
     if not frozen(cfg):
-        return await i.response.send_message(f"ℹ️ На сервере **{guild.name}** заморозка не включена.", ephemeral=True)
+        return await say(i, f"ℹ️ На сервере **{guild.name}** заморозка не включена.", ephemeral=True)
     cfg["freeze"].update(enabled=False, by=None, since=None, reason="", until=None)
     bot.store.save()
     await audit(guild, cfg, i.user.id, "freeze", "Заморозка принудительно выключена создателем бота", True)
-    await i.response.send_message(f"🔓 Заморозка на сервере **{guild.name}** выключена.", ephemeral=True)
+    await say(i, f"🔓 Заморозка на сервере **{guild.name}** выключена.", ephemeral=True)
 
 
 def channel_problems(guild: discord.Guild, cfg: dict) -> tuple:
@@ -2639,7 +2768,8 @@ def channel_problems(guild: discord.Guild, cfg: dict) -> tuple:
               ("Журнал", cfg["log_channel"], base),
               ("Заявки по штрафам", cfg["fines"]["channel"], base + ["attach_files"]),
               ("Семейные команды", cfg["family"]["channel"], base),
-              ("Заявки по дани", cfg["tax"]["channel"], base + ["attach_files"])]
+              ("Заявки по налогу", cfg["tax"]["channel"], base + ["attach_files"]),
+              ("Сводка по налогу", cfg["tax"]["report_channel"], base)]
     wanted += [(f"Список «{r['name']}»", r["channel_id"], base + ["read_message_history"])
                for r in cfg["rosters"].values() if r["message_id"]]
     names = {"view_channel": "Просмотр канала", "send_messages": "Отправка сообщений",
@@ -2649,13 +2779,13 @@ def channel_problems(guild: discord.Guild, cfg: dict) -> tuple:
     t = cfg["tax"]
     if t["enabled"]:
         if not guild.me.guild_permissions.manage_roles:
-            out.append("❌ Дань: нет права «Управлять ролями»")
+            out.append("❌ Налог: нет права «Управлять ролями»")
         for rid in [t["role1"], t["role2"]] + (t["rank_roles"] if t["rank_mode"] == "remove" else []):
             role = guild.get_role(rid or 0)
             if role is None or not role.is_assignable():
-                out.append(f"❌ Дань: бот не может выдавать роль {f'<@&{rid}>' if rid else '(не задана)'}")
+                out.append(f"❌ Налог: бот не может выдавать роль {f'<@&{rid}>' if rid else '(не задана)'}")
         if t["source"] == "roster" and t["roster"] not in cfg["rosters"]:
-            out.append("❌ Дань: список плательщиков удалён")
+            out.append("❌ Налог: список плательщиков удалён")
     for title, cid, perms in wanted:
         if not cid:
             if title in ("Объявления", "Сбор данных"):
@@ -2687,7 +2817,7 @@ async def cmd_c_health(i: discord.Interaction, server_id: Optional[str] = None):
     if server_id:
         guild = target_guild(i, server_id)
         if guild is None:
-            return await i.response.send_message("❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
+            return await say(i, "❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
         guilds = [guild]
     else:
         guilds = sorted(bot.guilds, key=lambda g: g.name.lower())
@@ -2708,7 +2838,7 @@ async def cmd_c_health(i: discord.Interaction, server_id: Optional[str] = None):
     e = discord.Embed(title=f"🩺 Проверка прав · с замечаниями: {bad} из {len(guilds)}",
                       description="\n\n".join(out) or "нет серверов",
                       colour=discord.Colour.orange() if bad else discord.Colour.green())
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 PRES_STATUS_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in PRESENCE_STATUSES.items()]
@@ -2727,7 +2857,7 @@ async def cmd_c_presence_set(i: discord.Interaction, type: app_commands.Choice[s
         link = (url or p["url"] or "").strip()
         if not link.startswith(("https://twitch.tv/", "https://www.twitch.tv/", "https://www.youtube.com/",
                                 "https://youtube.com/", "https://youtu.be/")):
-            return await i.response.send_message("❌ Для «Стримит» нужна ссылка на Twitch или YouTube (https://…).",
+            return await say(i, "❌ Для «Стримит» нужна ссылка на Twitch или YouTube (https://…).",
                                                  ephemeral=True)
         p["url"] = link
     p["type"], p["texts"] = type.value, [text.strip()]
@@ -2735,17 +2865,17 @@ async def cmd_c_presence_set(i: discord.Interaction, type: app_commands.Choice[s
         p["status"] = status.value
     bot.store.save()
     await apply_presence(force=True)
-    await i.response.send_message(f"✅ Статус обновлён: **{PRESENCE_TYPES[type.value]}** {text}", ephemeral=True)
+    await say(i, f"✅ Статус обновлён: **{PRESENCE_TYPES[type.value]}** {text}", ephemeral=True)
 
 
 @cg.command(name="presence_add", description="Добавить ещё один текст в чередование статуса")
 async def cmd_c_presence_add(i: discord.Interaction, text: app_commands.Range[str, 1, 128]):
     p = get_presence()
     if len(p["texts"]) >= 10:
-        return await i.response.send_message("❌ Максимум 10 текстов.", ephemeral=True)
+        return await say(i, "❌ Максимум 10 текстов.", ephemeral=True)
     p["texts"].append(text.strip())
     bot.store.save()
-    await i.response.send_message(f"✅ Добавлено. Текстов в чередовании: {len(p['texts'])}.", ephemeral=True)
+    await say(i, f"✅ Добавлено. Текстов в чередовании: {len(p['texts'])}.", ephemeral=True)
 
 
 async def presence_text_ac(i: discord.Interaction, current: str) -> list[app_commands.Choice[int]]:
@@ -2760,12 +2890,12 @@ async def presence_text_ac(i: discord.Interaction, current: str) -> list[app_com
 async def cmd_c_presence_remove(i: discord.Interaction, index: app_commands.Range[int, 1, 10]):
     p = get_presence()
     if index > len(p["texts"]):
-        return await i.response.send_message(f"❌ Текста №{index} нет. Всего текстов: {len(p['texts'])}.",
+        return await say(i, f"❌ Текста №{index} нет. Всего текстов: {len(p['texts'])}.",
                                              ephemeral=True)
     removed = p["texts"].pop(index - 1)
     bot.store.save()
     await apply_presence(force=True)
-    await i.response.send_message(f"✅ Удалён текст №{index}: {removed}\nОсталось текстов: {len(p['texts'])}.",
+    await say(i, f"✅ Удалён текст №{index}: {removed}\nОсталось текстов: {len(p['texts'])}.",
                                   ephemeral=True)
 
 
@@ -2775,7 +2905,7 @@ async def cmd_c_presence_clear(i: discord.Interaction):
     p["texts"] = []
     bot.store.save()
     await apply_presence(force=True)
-    await i.response.send_message("✅ Активность убрана.", ephemeral=True)
+    await say(i, "✅ Активность убрана.", ephemeral=True)
 
 
 @cg.command(name="presence_status", description="Сменить только статус (в сети / неактивен / не беспокоить / невидимка)")
@@ -2785,14 +2915,14 @@ async def cmd_c_presence_state(i: discord.Interaction, status: app_commands.Choi
     p["status"] = status.value
     bot.store.save()
     await apply_presence(force=True)
-    await i.response.send_message(f"✅ Статус: **{status.name}**.", ephemeral=True)
+    await say(i, f"✅ Статус: **{status.name}**.", ephemeral=True)
 
 
 @cg.command(name="presence_interval", description="Как часто менять тексты статуса (секунды)")
 async def cmd_c_presence_interval(i: discord.Interaction, seconds: app_commands.Range[int, 30, 3600]):
     get_presence()["interval"] = seconds
     bot.store.save()
-    await i.response.send_message(f"✅ Тексты меняются каждые {seconds} с.", ephemeral=True)
+    await say(i, f"✅ Тексты меняются каждые {seconds} с.", ephemeral=True)
 
 
 @cg.command(name="presence_show", description="Показать текущие настройки статуса бота")
@@ -2800,7 +2930,7 @@ async def cmd_c_presence_show(i: discord.Interaction):
     p = get_presence()
     texts = "\n".join(f"{n}. {t}" for n, t in enumerate(p["texts"], 1)) or "—"
     shown = render_presence_text(p["texts"][_presence_state["idx"] % len(p["texts"])]) if p["texts"] else "—"
-    await i.response.send_message(
+    await say(i, 
         f"**Статус:** {PRESENCE_STATUSES[p['status']]}\n**Тип:** {PRESENCE_TYPES[p['type']]}\n"
         f"**Смена текстов:** каждые {p['interval']} с\n**Сейчас показывается:** {shown}\n**Тексты:**\n{texts}"
         + (f"\n**Ссылка:** {p['url']}" if p["url"] else ""), ephemeral=True)
@@ -2810,7 +2940,7 @@ async def cmd_c_presence_show(i: discord.Interaction):
 async def cmd_c_presence_vars(i: discord.Interaction):
     v = presence_vars()
     rows = [f"`{{{k}}}` — {PRESENCE_VARS_DOC[k]}\n　сейчас: **{v[k]}**" for k in PRESENCE_VARS_DOC]
-    await i.response.send_message("\n".join(rows)[:2000], ephemeral=True)
+    await say(i, "\n".join(rows)[:2000], ephemeral=True)
 
 
 @cg.command(name="info", description="Сведения о боте: версия, серверы, задержка, создатель и команда")
@@ -2828,7 +2958,7 @@ async def cmd_c_info(i: discord.Interaction):
     team = " ".join(f"<@{m}>" for m in sorted(bot.team_ids)) or "нет"
     e.add_field(name=f"Команда{' «' + bot.team_name + '»' if bot.team_name else ''}",
                 value=f"{team}\nРежим команды: **{'вкл — без ограничений' if team_mode_on() else 'выкл'}**", inline=False)
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 # ───────────────────────────── журнал (/audit) ─────────────────────────────
@@ -2840,13 +2970,13 @@ async def cmd_au_channel(i: discord.Interaction, channel: Optional[discord.TextC
     cfg = bot.store.cfg(i.guild_id)
     ok, text = ann_decision(i.user, cfg, "log_channel")   # как и остальные настройки: управляющие, при заморозке — «контролёры»
     if not ok:
-        return await i.response.send_message(text, ephemeral=True)
+        return await say(i, text, ephemeral=True)
     cfg["log_channel"] = channel.id if channel else None
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "settings",
                 f"Канал журнала: {channel.mention if channel else 'отключён'}",
                 is_creator(i.user) and not ann_decision(i.user, cfg, "log_channel", False)[0])
-    await i.response.send_message(
+    await say(i, 
         f"✅ Журнал будет писаться в {channel.mention}." if channel else "✅ Публикация журнала в канал отключена. "
         "Записи по-прежнему сохраняются, смотреть: `/audit recent`.", ephemeral=True)
 
@@ -2859,15 +2989,15 @@ async def cmd_au_channel(i: discord.Interaction, channel: Optional[discord.TextC
 async def cmd_au_recent(i: discord.Interaction, count: app_commands.Range[int, 1, 50] = 15,
                         kind: Optional[app_commands.Choice[str]] = None, server_id: Optional[str] = None):
     if server_id and server_id.strip() != str(i.guild_id) and not is_creator(i.user):
-        return await i.response.send_message("🚫 Смотреть журнал другого сервера может только создатель бота"
+        return await say(i, "🚫 Смотреть журнал другого сервера может только создатель бота"
                                              + (" и его команда." if team_mode_on() and bot.team_ids else "."),
                                              ephemeral=True)
     guild = target_guild(i, server_id)
     if guild is None:
-        return await i.response.send_message("❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
+        return await say(i, "❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
     cfg = bot.store.cfg(guild.id)
     if not (is_manager(i.user) or is_freeze_controller(i.user, cfg) or is_creator(i.user)):
-        return await i.response.send_message("🚫 Журнал доступен участникам с правом «Управление сервером», "
+        return await say(i, "🚫 Журнал доступен участникам с правом «Управление сервером», "
                                              "«контролёрам» заморозки, владельцу сервера, создателю бота и его команде.",
                                              ephemeral=True)
     rows = [x for x in cfg["journal"] if not kind or x["kind"] == kind.value][-count:][::-1]
@@ -2882,7 +3012,7 @@ async def cmd_au_recent(i: discord.Interaction, count: app_commands.Range[int, 1
     e = discord.Embed(title=f"📒 Журнал: {guild.name}", description="\n".join(lines) or "Записей нет.",
                       colour=discord.Colour.dark_grey())
     e.set_footer(text=f"Показано {len(lines)} из {len(cfg['journal'])} сохранённых · 👑 — вмешательство создателя бота или его команды")
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 # ───────────────────────────── штрафы (/fines) ─────────────────────────────
@@ -3059,7 +3189,7 @@ async def notify(guild: discord.Guild, cfg: dict, f: dict, event: str) -> str:
     e = discord.Embed(title=title, description="\n".join(lines), colour=colour, timestamp=discord.utils.utcnow())
     e.set_footer(text=f"Сервер: {guild.name} · отключить уведомления: /fines notify")
     try:
-        await member.send(embed=e)
+        await member.send(embed=polish(e, guild.id))
         return "sent"
     except discord.Forbidden:
         log.info("Уведомление по штрафу #%s не доставлено: у участника %s закрыты личные сообщения", f["id"], f["user"])
@@ -3154,11 +3284,11 @@ class FinePageButton(discord.ui.DynamicItem[discord.ui.Button], template=r"finep
         cfg = bot.store.cfg(interaction.guild_id)
         if self.uid == 0:
             if not fines_ok(interaction.user, cfg, "review"):
-                return await interaction.response.edit_message(content=deny_fines(cfg, "review"), embed=None, view=None)
+                return await redraw(interaction, content=deny_fines(cfg, "review"), embed=None, view=None)
             embed, view = build_queue(interaction.guild, cfg, interaction.user, self.page)
         else:
             embed, view = build_profile(interaction.guild, cfg, self.uid, interaction.user, self.page)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await redraw(interaction, embed=embed, view=view)
 
 
 class FineListButton(discord.ui.DynamicItem[discord.ui.Button],
@@ -3175,9 +3305,9 @@ class FineListButton(discord.ui.DynamicItem[discord.ui.Button],
     async def callback(self, interaction: discord.Interaction):
         cfg = bot.store.cfg(interaction.guild_id)
         if not (fines_ok(interaction.user, cfg, "issue") or fines_ok(interaction.user, cfg, "review")):
-            return await interaction.response.edit_message(content=deny_fines(cfg, "issue"), embed=None, view=None)
+            return await redraw(interaction, content=deny_fines(cfg, "issue"), embed=None, view=None)
         embed, view = build_list(interaction.guild, cfg, self.st, self.uid, self.page)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await redraw(interaction, embed=embed, view=view)
 
 
 # ── профиль и очередь
@@ -3252,7 +3382,7 @@ def build_profile(guild: discord.Guild, cfg: dict, target_id: int, viewer: disco
             view.add_item(FinePageButton(target_id, page - 1, "◀ Назад"))
         if page < pages - 1:
             view.add_item(FinePageButton(target_id, page + 1, "Вперёд ▶"))
-    return e, view
+    return style_section(e, guild.id, "fines"), view
 
 
 def queue_items(cfg: dict, viewer: discord.Member) -> list:
@@ -3379,14 +3509,14 @@ async def finish_decision(i: discord.Interaction, cfg: dict, f: dict, act: str, 
     """Применяет решение и обновляет то сообщение, из которого оно принято (карточка, очередь или профиль)."""
     await decide(i.guild, cfg, f, i.user, act, note)
     if in_channel and f.get("req") and f["req"].get("decision"):
-        await i.edit_original_response(embed=request_embed(cfg, f), view=None)
+        await rewrite(i, embed=request_embed(cfg, f), view=None)
     elif ctx and ctx.startswith("q"):
         embed, view = build_queue(i.guild, cfg, i.user, int(ctx[1:] or 0))
-        await i.edit_original_response(embed=embed, view=view)
+        await rewrite(i, embed=embed, view=view)
         await sync_request(i.guild, cfg, f)
     else:
         embed, view = build_profile(i.guild, cfg, f["user"], i.user, page_of(cfg, f))
-        await i.edit_original_response(embed=embed, view=view)
+        await rewrite(i, embed=embed, view=view)
         await sync_request(i.guild, cfg, f)
 
 
@@ -3459,18 +3589,18 @@ class PayModal(discord.ui.Modal):
         f = get_fine(cfg, self.fid)
         err = check_owner(i, cfg, f, "pay") if f else "Штраф не найден."
         if err:
-            return await i.response.send_message(err, ephemeral=True)
+            return await say(i, err, ephemeral=True)
         files = self.proof.component.values
         if not files:
-            return await i.response.send_message("❌ Нужно прикрепить фото или скриншот оплаты.", ephemeral=True)
+            return await say(i, "❌ Нужно прикрепить фото или скриншот оплаты.", ephemeral=True)
         await i.response.defer()
         try:
             await submit_request(i.guild, cfg, f, i.user, "payment", self.comment.component.value or "", files[0])
         except FineError as e:
-            return await i.followup.send(f"❌ {e}", ephemeral=True)
+            return await follow(i, f"❌ {e}", ephemeral=True)
         embed, view = build_profile(i.guild, cfg, f["user"], i.user, page_of(cfg, f))
-        await i.edit_original_response(embed=embed, view=view)
-        await i.followup.send(f"✅ Оплата штрафа #{f['id']} отправлена на проверку. Статус: "
+        await rewrite(i, embed=embed, view=view)
+        await follow(i, f"✅ Оплата штрафа #{f['id']} отправлена на проверку. Статус: "
                               f"{' '.join(FINE_STATUSES['payment'])}.", ephemeral=True)
 
 
@@ -3490,17 +3620,17 @@ class AppealModal(discord.ui.Modal):
         f = get_fine(cfg, self.fid)
         err = check_owner(i, cfg, f, "appeal") if f else "Штраф не найден."
         if err:
-            return await i.response.send_message(err, ephemeral=True)
+            return await say(i, err, ephemeral=True)
         files = self.proof.component.values if self.proof is not None else []
         await i.response.defer()
         try:
             await submit_request(i.guild, cfg, f, i.user, "appeal", self.reason.component.value or "",
                                  files[0] if files else None)
         except FineError as e:
-            return await i.followup.send(f"❌ {e}", ephemeral=True)
+            return await follow(i, f"❌ {e}", ephemeral=True)
         embed, view = build_profile(i.guild, cfg, f["user"], i.user, page_of(cfg, f))
-        await i.edit_original_response(embed=embed, view=view)
-        await i.followup.send(f"✅ Обжалование штрафа #{f['id']} отправлено. Статус: "
+        await rewrite(i, embed=embed, view=view)
+        await follow(i, f"✅ Обжалование штрафа #{f['id']} отправлено. Статус: "
                               f"{' '.join(FINE_STATUSES['appeal'])}.", ephemeral=True)
 
 
@@ -3518,7 +3648,7 @@ class ReasonModal(discord.ui.Modal):
         f = get_fine(cfg, self.fid)
         err = check_review(i, cfg, f, self.act) if f else "Штраф не найден."   # права могли пропасть, пока окно было открыто
         if err:
-            return await i.response.send_message(err, ephemeral=True)
+            return await say(i, err, ephemeral=True)
         await i.response.defer()
         await finish_decision(i, cfg, f, self.act, (self.reason.component.value or "").strip(), self.in_channel,
                               self.ctx)
@@ -3526,7 +3656,7 @@ class ReasonModal(discord.ui.Modal):
 
 async def show_history(i: discord.Interaction, cfg: dict, f: dict):
     if not can_see_details(i.user, cfg, f):
-        return await i.response.send_message("🔒 История этого штрафа вам недоступна.", ephemeral=True)
+        return await say(i, "🔒 История этого штрафа вам недоступна.", ephemeral=True)
     lines = []
     for ev in reversed(f.get("history", [])):
         who = fmt_actor(ev["actor"])
@@ -3541,21 +3671,21 @@ async def show_history(i: discord.Interaction, cfg: dict, f: dict):
     e = discord.Embed(title=f"📜 История штрафа #{f['id']}", description="\n".join(out) or "Событий нет.",
                       colour=discord.Colour.blurple())
     e.set_footer(text=f"{money(cfg, f['amount'])} · {' '.join(FINE_STATUSES[f['status']])}")
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def handle_fine_button(i: discord.Interaction, act: str, fid: int, ctx: Optional[str] = None):
     cfg = bot.store.cfg(i.guild_id)
     f = get_fine(cfg, fid)
     if not f:
-        return await i.response.send_message(f"❌ Штраф #{fid} не найден.", ephemeral=True)
+        return await say(i, f"❌ Штраф #{fid} не найден.", ephemeral=True)
     if act == "history":
         return await show_history(i, cfg, f)
     in_channel = bool(f.get("req") and i.message and f["req"].get("message") == i.message.id)
     if act in REVIEW_STATUS:
         err = check_review(i, cfg, f, act)
         if err:
-            return await i.response.send_message(err, ephemeral=True)
+            return await say(i, err, ephemeral=True)
         if act in ("reject", "payno", "appealno"):
             return await i.response.send_modal(ReasonModal(fid, act, in_channel, ctx))
         await i.response.defer()
@@ -3563,15 +3693,15 @@ async def handle_fine_button(i: discord.Interaction, act: str, fid: int, ctx: Op
     if act in ("pay", "appeal"):
         err = check_owner(i, cfg, f, act)
         if err:
-            return await i.response.send_message(err, ephemeral=True)
+            return await say(i, err, ephemeral=True)
         if act == "appeal":
             return await i.response.send_modal(AppealModal(fid))
         if HAS_FILE_UPLOAD:
             return await i.response.send_modal(PayModal(fid))
-        return await i.response.send_message(
+        return await say(i, 
             f"Эта версия библиотеки не поддерживает загрузку файлов в окне. Оплатите командой "
             f"{cmd_mention('fines pay')}: `number: {fid}`, `proof` — ваше фото или скриншот.", ephemeral=True)
-    await i.response.send_message("Неизвестное действие.", ephemeral=True)
+    await say(i, "Неизвестное действие.", ephemeral=True)
 
 
 # ── напоминания о сроке оплаты
@@ -3629,18 +3759,18 @@ async def cmd_f_profile(i: discord.Interaction, user: Optional[discord.Member] =
     cfg = bot.store.cfg(i.guild_id)
     target = user or i.user
     if target.bot:
-        return await i.response.send_message("ℹ️ У ботов нет профиля штрафов.", ephemeral=True)
+        return await say(i, "ℹ️ У ботов нет профиля штрафов.", ephemeral=True)
     embed, view = build_profile(i.guild, cfg, target.id, i.user, 0)
-    await i.response.send_message(embed=embed, view=view, ephemeral=True)
+    await say(i, embed=embed, view=view, ephemeral=True)
 
 
 @fn.command(name="queue", description="Очередь на рассмотрение: штрафы, оплаты и обжалования, ждущие решения")
 async def cmd_f_queue(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not fines_ok(i.user, cfg, "review"):
-        return await i.response.send_message(deny_fines(cfg, "review"), ephemeral=True)
+        return await say(i, deny_fines(cfg, "review"), ephemeral=True)
     embed, view = build_queue(i.guild, cfg, i.user, 0)
-    await i.response.send_message(embed=embed, view=view, ephemeral=True)
+    await say(i, embed=embed, view=view, ephemeral=True)
 
 
 @fn.command(name="issue", description="Выписать штраф участнику (сначала он попадёт на рассмотрение)")
@@ -3650,9 +3780,9 @@ async def cmd_f_issue(i: discord.Interaction, user: discord.Member, amount: app_
                       reason: app_commands.Range[str, 3, 300], days: Optional[app_commands.Range[int, 0, 365]] = None):
     cfg = bot.store.cfg(i.guild_id)
     if not fines_ok(i.user, cfg, "issue"):
-        return await i.response.send_message(deny_fines(cfg, "issue"), ephemeral=True)
+        return await say(i, deny_fines(cfg, "issue"), ephemeral=True)
     if user.bot:
-        return await i.response.send_message("❌ Нельзя выписать штраф боту.", ephemeral=True)
+        return await say(i, "❌ Нельзя выписать штраф боту.", ephemeral=True)
     fi = cfg["fines"]
     fid = fi["next_id"]
     fi["next_id"] += 1
@@ -3668,7 +3798,7 @@ async def cmd_f_issue(i: discord.Interaction, user: discord.Member, amount: app_
                 override_fines(i.user, cfg, None, "issue"))
     dm = await notify(i.guild, cfg, f, "issued")
     eff = days if days is not None else fi["due_days"]
-    await i.response.send_message(
+    await say(i, 
         f"✅ Штраф **#{fid}** на {user.mention}: **{money(cfg, amount)}** — {reason.strip()}\n"
         f"Статус: {' '.join(FINE_STATUSES['pending'])}. Он появился в профиле участника и ждёт одобрения "
         f"уполномоченных ({cmd_mention('fines queue')}).\n"
@@ -3709,13 +3839,13 @@ async def cmd_f_pay(i: discord.Interaction, number: int, proof: discord.Attachme
     f = get_fine(cfg, number)
     err = check_owner(i, cfg, f, "pay") if f else f"❌ Штраф #{number} не найден."
     if err:
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     await i.response.defer(ephemeral=True)
     try:
         await submit_request(i.guild, cfg, f, i.user, "payment", comment or "", proof)
     except FineError as e:
-        return await i.followup.send(f"❌ {e}", ephemeral=True)
-    await i.followup.send(f"✅ Оплата штрафа #{f['id']} отправлена на проверку. Статус: "
+        return await follow(i, f"❌ {e}", ephemeral=True)
+    await follow(i, f"✅ Оплата штрафа #{f['id']} отправлена на проверку. Статус: "
                           f"{' '.join(FINE_STATUSES['payment'])}.", ephemeral=True)
 
 
@@ -3727,17 +3857,17 @@ async def cmd_f_edit(i: discord.Interaction, number: int, amount: Optional[app_c
     cfg = bot.store.cfg(i.guild_id)
     f = get_fine(cfg, number)
     if not f:
-        return await i.response.send_message(f"❌ Штраф #{number} не найден.", ephemeral=True)
+        return await say(i, f"❌ Штраф #{number} не найден.", ephemeral=True)
     if not edit_ok(i.user, cfg, f):
-        return await i.response.send_message(
+        return await say(i, 
             "🚫 Править штраф могут рассматривающие, а выписавший — только свой штраф, пока он на рассмотрении "
             f"(и не на самого себя).{freeze_hint(cfg)}", ephemeral=True)
     if f["status"] not in ("pending", "active"):
-        return await i.response.send_message(
+        return await say(i, 
             f"ℹ️ Штраф #{number} сейчас «{FINE_STATUSES[f['status']][1]}»: править можно только штрафы на рассмотрении "
             "и выписанные. Если нужно, отмените штраф: `/fines cancel`.", ephemeral=True)
     if amount is None and reason is None:
-        return await i.response.send_message("ℹ️ Укажите новую сумму и/или причину.", ephemeral=True)
+        return await say(i, "ℹ️ Укажите новую сумму и/или причину.", ephemeral=True)
     changes = []
     if amount is not None and amount != f["amount"]:
         changes.append(f"сумма {money(cfg, f['amount'])} → {money(cfg, amount)}")
@@ -3746,14 +3876,14 @@ async def cmd_f_edit(i: discord.Interaction, number: int, amount: Optional[app_c
         changes.append(f"причина: «{f['reason']}» → «{reason.strip()}»")
         f["reason"] = reason.strip()
     if not changes:
-        return await i.response.send_message("ℹ️ Данные не изменились.", ephemeral=True)
+        return await say(i, "ℹ️ Данные не изменились.", ephemeral=True)
     f["note"] = "Штраф изменён: " + "; ".join(changes)
     fine_event(f, i.user.id, "Штраф изменён", "; ".join(changes))
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "fines", f"Штраф #{number} изменён: {'; '.join(changes)}",
                 is_creator(i.user) and not edit_ok(i.user, cfg, f, creator=False))
     await notify(i.guild, cfg, f, "edit")
-    await i.response.send_message(f"✅ Штраф #{number} изменён: {'; '.join(changes)}", ephemeral=True,
+    await say(i, f"✅ Штраф #{number} изменён: {'; '.join(changes)}", ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -3764,13 +3894,13 @@ async def cmd_f_cancel(i: discord.Interaction, number: int, reason: Optional[app
     cfg = bot.store.cfg(i.guild_id)
     f = get_fine(cfg, number)
     if not f:
-        return await i.response.send_message(f"❌ Штраф #{number} не найден.", ephemeral=True)
+        return await say(i, f"❌ Штраф #{number} не найден.", ephemeral=True)
     if not edit_ok(i.user, cfg, f):
-        return await i.response.send_message(
+        return await say(i, 
             "🚫 Отменять штраф могут рассматривающие, а выписавший — только свой штраф, пока он на рассмотрении "
             f"(и не на самого себя).{freeze_hint(cfg)}", ephemeral=True)
     if f["status"] not in OPEN_STATUSES:
-        return await i.response.send_message(
+        return await say(i, 
             f"ℹ️ Штраф #{number} уже «{FINE_STATUSES[f['status']][1]}»: отменять нечего.", ephemeral=True)
     f["status"] = "cancelled"
     f["note"] = "Штраф отменён уполномоченным" + (f": {reason.strip()}" if reason else "")
@@ -3784,7 +3914,7 @@ async def cmd_f_cancel(i: discord.Interaction, number: int, reason: Optional[app
                 is_creator(i.user) and not edit_ok(i.user, cfg, f, creator=False))
     await sync_request(i.guild, cfg, f)
     await notify(i.guild, cfg, f, "cancel")
-    await i.response.send_message(f"✅ Штраф #{number} отменён.", ephemeral=True)
+    await say(i, f"✅ Штраф #{number} отменён.", ephemeral=True)
 
 
 LIST_STATUS_CHOICES = ([app_commands.Choice(name="Все", value="all"),
@@ -3799,9 +3929,9 @@ async def cmd_f_list(i: discord.Interaction, status: Optional[app_commands.Choic
                      user: Optional[discord.Member] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := staff_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     embed, view = build_list(i.guild, cfg, status.value if status else "all", user.id if user else 0, 0)
-    await i.response.send_message(embed=embed, view=view, ephemeral=True,
+    await say(i, embed=embed, view=view, ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -3812,7 +3942,7 @@ async def cmd_f_list(i: discord.Interaction, status: Optional[app_commands.Choic
 async def cmd_f_stats(i: discord.Interaction, period: Optional[app_commands.Choice[int]] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := staff_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     days = period.value if period else 0
     since = int(time.time()) - days * 86400 if days else 0
     items = [x for x in cfg["fines"]["items"].values() if x["created"] >= since]
@@ -3843,7 +3973,7 @@ async def cmd_f_stats(i: discord.Interaction, period: Optional[app_commands.Choi
     e.add_field(name="Топ должников (не оплачено)",
                 value="\n".join(f"{n}. <@{u}> — {money(cfg, v[0])} ({v[1]} шт.)" for n, (u, v) in enumerate(top, 1))
                 or "Должников нет 🎉", inline=False)
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 def csv_safe(text: str) -> str:
@@ -3873,13 +4003,13 @@ async def cmd_f_export(i: discord.Interaction, period: Optional[app_commands.Cho
                        user: Optional[discord.Member] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := staff_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     days = period.value if period else 0
     since = int(time.time()) - days * 86400 if days else 0
     items = [x for x in cfg["fines"]["items"].values()
              if x["created"] >= since and (user is None or x["user"] == user.id)]
     if not items:
-        return await i.response.send_message("ℹ️ Под эти условия не попал ни один штраф.", ephemeral=True)
+        return await say(i, "ℹ️ Под эти условия не попал ни один штраф.", ephemeral=True)
     await i.response.defer(ephemeral=True)
     names = {}
     ids = list(dict.fromkeys(u for x in items for u in (x["user"], x["issuer"])))
@@ -3889,7 +4019,7 @@ async def cmd_f_export(i: discord.Interaction, period: Optional[app_commands.Cho
             names[uid] = m.display_name
     file = discord.File(io.BytesIO(fines_csv(cfg, items, names)), filename=f"fines_{datetime.now():%Y-%m-%d}.csv")
     await audit(i.guild, cfg, i.user.id, "fines", f"Выгрузка штрафов в CSV ({len(items)} шт.)")
-    await i.followup.send(f"📄 Штрафов в таблице: {len(items)}.", file=file, ephemeral=True)
+    await follow(i, f"📄 Штрафов в таблице: {len(items)}.", file=file, ephemeral=True)
 
 
 @fn.command(name="notify", description="Включить или выключить личные уведомления о ваших штрафах")
@@ -3904,7 +4034,7 @@ async def cmd_f_notify(i: discord.Interaction, enabled: bool):
     bot.store.save()
     note = "" if cfg["fines"]["notify_dm"] else "\n⚠️ Уведомления сейчас выключены на всём сервере (`/fines settings`)."
     if not enabled:
-        return await i.response.send_message("✅ Личные уведомления о штрафах выключены." + note, ephemeral=True)
+        return await say(i, "✅ Личные уведомления о штрафах выключены." + note, ephemeral=True)
     await i.response.defer(ephemeral=True)
     try:   # проверочное сообщение: сразу видно, доходят ли личные сообщения
         await i.user.send(embed=discord.Embed(
@@ -3917,19 +4047,19 @@ async def cmd_f_notify(i: discord.Interaction, enabled: bool):
                   "включите «Личные сообщения» от участников сервера, иначе уведомления приходить не будут.")
     except discord.HTTPException:
         result = "⚠️ Не удалось отправить проверочное сообщение (ошибка Discord)."
-    await i.followup.send(f"✅ Личные уведомления о штрафах включены. {result}{note}", ephemeral=True)
+    await follow(i, f"✅ Личные уведомления о штрафах включены. {result}{note}", ephemeral=True)
 
 
 @fn.command(name="channel", description="Единый канал для заявок: оплаты и обжалования штрафов")
 async def cmd_f_channel(i: discord.Interaction, channel: Optional[discord.TextChannel] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := fines_settings_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     cfg["fines"]["channel"] = channel.id if channel else None
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "fines", f"Канал заявок по штрафам: {channel.mention if channel else 'не задан'}",
                 is_creator(i.user) and not ann_decision(i.user, cfg, "fines_settings", False)[0])
-    await i.response.send_message(
+    await say(i, 
         f"✅ Заявки по штрафам: {channel.mention}" if channel else "✅ Канал заявок снят: оплата и обжалование "
         "станут недоступны, пока его не задать.", ephemeral=True)
 
@@ -3941,7 +4071,7 @@ async def cmd_f_access(i: discord.Interaction, action: app_commands.Choice[str],
                        target: Union[discord.Member, discord.Role], enabled: bool = True):
     cfg = bot.store.cfg(i.guild_id)
     if (err := fines_settings_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     acc = cfg["fines"]["access"][action.value]
     lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
     if enabled and target.id not in lst:
@@ -3952,7 +4082,7 @@ async def cmd_f_access(i: discord.Interaction, action: app_commands.Choice[str],
     await audit(i.guild, cfg, i.user.id, "access",
                 f"Штрафы · {action.name}: {target.mention} — {'доступ выдан' if enabled else 'доступ убран'}",
                 is_creator(i.user) and not ann_decision(i.user, cfg, "fines_settings", False)[0])
-    await i.response.send_message(
+    await say(i, 
         f"✅ **{action.name}**\n{target.mention}: {'доступ выдан' if enabled else 'доступ убран'}\n"
         f"Сейчас имеют доступ: {format_access(acc)}\n"
         + ("ℹ️ Уполномоченные из этого списка получают пинг в канале заявок." if action.value == "review" else ""),
@@ -3976,7 +4106,7 @@ async def cmd_f_settings(i: discord.Interaction, currency: Optional[app_commands
         fch = f"<#{fi['channel']}>" if fi["channel"] else "не задан"
         yn = lambda v: "да" if v else "нет"
         sm = fines_summary(cfg)
-        return await i.response.send_message(
+        return await say(i, 
             f"**Канал заявок:** {fch}\n**Выписывают:** {format_access(fi['access']['issue'])}\n"
             f"**Рассматривают:** {format_access(fi['access']['review'])}\n**Валюта:** {fi['currency'] or '—'}\n"
             f"**Срок оплаты по умолчанию:** {str(fi['due_days']) + ' дн.' if fi['due_days'] else 'без срока'}\n"
@@ -3986,7 +4116,7 @@ async def cmd_f_settings(i: discord.Interaction, currency: Optional[app_commands
             f"**Сейчас:** открытых {sm['open']}, ждут решения {sm['review']}, просрочено {sm['overdue']}",
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
     if (err := fines_settings_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     if currency is not None:
         fi["currency"] = "" if currency.strip() == "-" else currency.strip()
     for key, val in (("public_reason", public_reason), ("announce_hint", announce_hint), ("notify_dm", notify_dm),
@@ -3996,7 +4126,7 @@ async def cmd_f_settings(i: discord.Interaction, currency: Optional[app_commands
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "fines", "Изменены настройки штрафов (`/fines settings`)",
                 is_creator(i.user) and not ann_decision(i.user, cfg, "fines_settings", False)[0])
-    await i.response.send_message("✅ Настройки штрафов сохранены. Проверить: `/fines settings` без параметров.",
+    await say(i, "✅ Настройки штрафов сохранены. Проверить: `/fines settings` без параметров.",
                                   ephemeral=True)
 
 
@@ -4134,7 +4264,7 @@ CLEAN_TARGET_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in CLEAN_T
 async def cmd_cl_status(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not (is_manager(i.user) or is_freeze_controller(i.user, cfg) or is_creator(i.user)):
-        return await i.response.send_message("🚫 Нужны права «Управление сервером» или доступ «контролёра».", ephemeral=True)
+        return await say(i, "🚫 Нужны права «Управление сервером» или доступ «контролёра».", ephemeral=True)
     jr = cfg["journal"]
     closed = [f for f in cfg["fines"]["items"].values() if f["status"] in CLOSED_FINES]
     protected = sum(1 for x in jr if x.get("override"))
@@ -4166,7 +4296,7 @@ async def cmd_cl_status(i: discord.Interaction):
                            + ("\n".join(f"{n}: {fmt_size(path_size(p))}" for n, p in host) or "Кэшей для очистки нет")),
                     inline=False)
     e.set_footer(text="Очистка: /cleanup now · автоочистка: /cleanup auto")
-    await i.response.send_message(embed=e, ephemeral=True)
+    await say(i, embed=e, ephemeral=True)
 
 
 @cl.command(name="now", description="Очистить сразу: журнал или завершённые штрафы за период или за всё время")
@@ -4181,16 +4311,16 @@ async def cmd_cl_now(i: discord.Interaction, target: app_commands.Choice[str],
                      kind: Optional[app_commands.Choice[str]] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := cleanup_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     try:
         pred, desc = make_predicate(cfg, older_than_days, date_from, date_to, everything)
     except ValueError as e:
-        return await i.response.send_message(f"❌ {e}", ephemeral=True)
+        return await say(i, f"❌ {e}", ephemeral=True)
     tgt, kv = target.value, (kind.value if kind and target.value == "journal" else None)
     include_protected = is_creator(i.user)
     items, protected = plan_cleanup(cfg, tgt, pred, kv, include_protected)
     if not items:
-        return await i.response.send_message(
+        return await say(i, 
             f"ℹ️ {CLEAN_TARGETS[tgt]} ({desc}): нечего удалять."
             + (f" Защищённых записей вмешательства создателя 👑 пропущено: {protected}." if protected else ""),
             ephemeral=True)
@@ -4219,7 +4349,7 @@ async def cmd_cl_now(i: discord.Interaction, target: app_commands.Choice[str],
     def recheck(inter: discord.Interaction) -> Optional[str]:
         ok, text = ann_decision(inter.user, bot.store.cfg(inter.guild_id), "cleanup")   # права могли пропасть за время ожидания
         return None if ok else text
-    await i.response.send_message("\n".join(lines), view=ConfirmView(i.user.id, do, recheck=recheck), ephemeral=True)
+    await say(i, "\n".join(lines), view=ConfirmView(i.user.id, do, recheck=recheck), ephemeral=True)
 
 
 @cl.command(name="auto", description="Автоочистка по расписанию: как часто и сколько дней хранить")
@@ -4230,7 +4360,7 @@ async def cmd_cl_auto(i: discord.Interaction, target: app_commands.Choice[str], 
                       keep_days: Optional[app_commands.Range[int, 0, 3650]] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := cleanup_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     a = cfg["cleanup"][target.value]
     a["every_days"] = frequency.value
     if frequency.value:
@@ -4243,7 +4373,7 @@ async def cmd_cl_auto(i: discord.Interaction, target: app_commands.Choice[str], 
             if frequency.value else f"Автоочистка «{CLEAN_TARGETS[target.value]}» отключена")
     await audit(i.guild, cfg, i.user.id, "cleanup", text,
                 is_creator(i.user) and not ann_decision(i.user, cfg, "cleanup", False)[0])
-    await i.response.send_message(
+    await say(i, 
         f"✅ {text}." + (f"\nПервая очистка: <t:{a['next']}:f>." if a["next"] else "")
         + ("\nℹ️ Записи вмешательства создателя 👑 автоочисткой не удаляются." if target.value == "journal" else "")
         + "\nПока включена заморозка, автоочистка приостанавливается.", ephemeral=True)
@@ -4252,12 +4382,12 @@ async def cmd_cl_auto(i: discord.Interaction, target: app_commands.Choice[str], 
 @cl.command(name="servers", description="Удалить данные серверов, на которых бота уже нет (создатель бота)")
 async def cmd_cl_servers(i: discord.Interaction):
     if (err := only_creator(i)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     if not bot.is_ready():
-        return await i.response.send_message("ℹ️ Бот ещё запускается, повторите чуть позже.", ephemeral=True)
+        return await say(i, "ℹ️ Бот ещё запускается, повторите чуть позже.", ephemeral=True)
     orphans = orphan_servers()
     if not orphans:
-        return await i.response.send_message("ℹ️ Данных отсутствующих серверов нет.", ephemeral=True)
+        return await say(i, "ℹ️ Данных отсутствующих серверов нет.", ephemeral=True)
     size = sum(json_size(bot.store.data[g]) for g in orphans)
 
     async def do() -> str:
@@ -4266,7 +4396,7 @@ async def cmd_cl_servers(i: discord.Interaction):
             bot.store.data.pop(g, None)
         bot.store.save()
         return f"✅ Удалены данные серверов: {len(gone)}. Освобождено около {fmt_size(size)}."
-    await i.response.send_message(
+    await say(i, 
         f"Удалить данные **{len(orphans)}** серверов, на которых бота нет (около {fmt_size(size)})? "
         "Настройки, штрафы и журналы этих серверов исчезнут. Если бота потом вернут на сервер, всё придётся "
         "настраивать заново.\n`" + "`, `".join(orphans[:10]) + ("`…" if len(orphans) > 10 else "`"),
@@ -4276,10 +4406,10 @@ async def cmd_cl_servers(i: discord.Interaction):
 @cl.command(name="files", description="Удалить кэши на хостинге: __pycache__, кэш pip, временный файл (создатель бота)")
 async def cmd_cl_files(i: discord.Interaction):
     if (err := only_creator(i)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     targets = host_targets()
     if not targets:
-        return await i.response.send_message("ℹ️ Кэшей для очистки не найдено.", ephemeral=True)
+        return await say(i, "ℹ️ Кэшей для очистки не найдено.", ephemeral=True)
     sizes = [(n, p, path_size(p)) for n, p in targets]
 
     async def do() -> str:
@@ -4291,7 +4421,7 @@ async def cmd_cl_files(i: discord.Interaction):
         await audit(i.guild, bot.store.cfg(i.guild_id), i.user.id, "cleanup",
                     f"Очищены кэши на хостинге, освобождено около {fmt_size(freed)}", True)
         return f"✅ Освобождено около **{fmt_size(freed)}**. Файл данных и код не затронуты."
-    await i.response.send_message(
+    await say(i, 
         "Будут удалены только эти кэши (бот, настройки и `data.json` не затрагиваются):\n"
         + "\n".join(f"• {n}: {fmt_size(sz)}" for n, p, sz in sizes)
         + f"\nИтого: {fmt_size(sum(sz for _, _, sz in sizes))}. Кэши создаются заново при необходимости.",
@@ -4571,58 +4701,58 @@ async def handle_family_button(i: discord.Interaction, act: str, pid: int):
     f = fam(cfg)
     p = f["proposals"].get(str(pid))
     if p is None:
-        return await i.response.send_message("ℹ️ Это предложение уже неактуально.", ephemeral=True)
+        return await say(i, "ℹ️ Это предложение уже неактуально.", ephemeral=True)
     if time.time() > p["expires"]:
         f["proposals"].pop(str(pid), None)
         bot.store.save()
-        return await i.response.edit_message(embed=proposal_embed(p, "⌛ Время ответа вышло.", discord.Colour.dark_grey()),
+        return await redraw(i, embed=proposal_embed(p, "⌛ Время ответа вышло.", discord.Colour.dark_grey()),
                                              view=None)
     if act == "cancel":
         if i.user.id != p["from"]:
-            return await i.response.send_message("🚫 Отозвать предложение может только тот, кто его сделал.", ephemeral=True)
+            return await say(i, "🚫 Отозвать предложение может только тот, кто его сделал.", ephemeral=True)
         f["proposals"].pop(str(pid), None)
         bot.store.save()
-        return await i.response.edit_message(embed=proposal_embed(p, "↩️ Предложение отозвано.", discord.Colour.dark_grey()),
+        return await redraw(i, embed=proposal_embed(p, "↩️ Предложение отозвано.", discord.Colour.dark_grey()),
                                              view=None, allowed_mentions=NOMENTION)
     if i.user.id != p["to"]:
-        return await i.response.send_message(f"🚫 Ответить на это предложение может только <@{p['to']}>.", ephemeral=True,
+        return await say(i, f"🚫 Ответить на это предложение может только <@{p['to']}>.", ephemeral=True,
                                              allowed_mentions=NOMENTION)
     f["proposals"].pop(str(pid), None)
     bot.store.save()
     if act == "no":
-        return await i.response.edit_message(
+        return await redraw(i, 
             embed=proposal_embed(p, "💔 Предложение отклонено. Бывает, держитесь!", discord.Colour.dark_grey()),
             view=None, allowed_mentions=NOMENTION)
     err = check_kind(cfg, p["kind"], p["from"], p["to"])   # за время ожидания всё могло измениться
     if err:
-        return await i.response.edit_message(embed=proposal_embed(p, f"⚠️ Уже не получится: {err}", discord.Colour.dark_grey()),
+        return await redraw(i, embed=proposal_embed(p, f"⚠️ Уже не получится: {err}", discord.Colour.dark_grey()),
                                              view=None, allowed_mentions=NOMENTION)
     link_apply(cfg, p["kind"], p["from"], p["to"], p.get("ring"))
     wed = RINGS.get(p.get("ring") or "gold", RINGS["gold"])
     done = {"marry": (f"💒 Свадьба состоялась! Обменялись кольцами: {wed[0]} {wed[1]}. Горько! 🎉", wed[3]),
             "adopt": ("🍼 В семье пополнение! Поздравляем! 🎉", discord.Colour.from_rgb(120, 190, 235)),
             "bestie": ("🤝 Теперь вы лучшие друзья! 🎉", discord.Colour.from_rgb(250, 200, 80))}[p["kind"]]
-    await i.response.edit_message(embed=proposal_embed(p, done[0], done[1]), view=None, allowed_mentions=NOMENTION)
+    await redraw(i, embed=proposal_embed(p, done[0], done[1]), view=None, allowed_mentions=NOMENTION)
 
 
 async def send_proposal(i: discord.Interaction, kind: str, target: discord.Member, ring: Optional[str] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     if target.bot:
-        return await i.response.send_message("🤖 У ботов нет чувств (проверено), поэтому им предлагать нельзя.", ephemeral=True)
+        return await say(i, "🤖 У ботов нет чувств (проверено), поэтому им предлагать нельзя.", ephemeral=True)
     if (err := check_kind(cfg, kind, i.user.id, target.id)):
-        return await i.response.send_message(f"⚠️ {err}", ephemeral=True, allowed_mentions=NOMENTION)
+        return await say(i, f"⚠️ {err}", ephemeral=True, allowed_mentions=NOMENTION)
     f = fam(cfg)
     now = int(time.time())
     for k in [k for k, p in f["proposals"].items() if p["expires"] < now]:   # заодно убираем протухшие
         f["proposals"].pop(k)
     mine = [p for p in f["proposals"].values() if p["from"] == i.user.id]
     if len(mine) >= MAX_PENDING_OUT:
-        return await i.response.send_message(f"ℹ️ У вас уже {len(mine)} предложения без ответа. Дождитесь ответа или отзовите их.",
+        return await say(i, f"ℹ️ У вас уже {len(mine)} предложения без ответа. Дождитесь ответа или отзовите их.",
                                              ephemeral=True)
     if any(p["from"] == i.user.id and p["to"] == target.id and p["kind"] == kind for p in f["proposals"].values()):
-        return await i.response.send_message("ℹ️ Вы уже сделали это предложение, ждём ответа.", ephemeral=True)
+        return await say(i, "ℹ️ Вы уже сделали это предложение, ждём ответа.", ephemeral=True)
     pid = f["next_pid"]
     f["next_pid"] += 1
     p = {"id": pid, "kind": kind, "from": i.user.id, "to": target.id, "created": now, "expires": now + PROPOSAL_TTL,
@@ -4631,7 +4761,7 @@ async def send_proposal(i: discord.Interaction, kind: str, target: discord.Membe
         p["ring"] = ring if ring in RINGS else "gold"
     f["proposals"][str(pid)] = p
     bot.store.save()
-    await i.response.send_message(content=f"<@{target.id}>", embed=proposal_embed(p), view=proposal_view(pid),
+    await say(i, content=f"<@{target.id}>", embed=proposal_embed(p), view=proposal_view(pid),
                                   allowed_mentions=discord.AllowedMentions(users=[target]))
     try:
         p["message"] = (await i.original_response()).id
@@ -4844,10 +4974,10 @@ async def cmd_fm_bestie(i: discord.Interaction, user: discord.Member):
 async def cmd_fm_divorce(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     sp = spouse_of(cfg, i.user.id)
     if not sp:
-        return await i.response.send_message("ℹ️ Вы не в браке, разводиться не с кем.", ephemeral=True)
+        return await say(i, "ℹ️ Вы не в браке, разводиться не с кем.", ephemeral=True)
     me = i.user.id
 
     async def do() -> str:
@@ -4862,7 +4992,7 @@ async def cmd_fm_divorce(i: discord.Interaction):
         except (discord.HTTPException, AttributeError):
             pass
         return "💔 Вы развелись."
-    await i.response.send_message(f"Развестись с <@{sp}>? Супруга об этом известят публично.",
+    await say(i, f"Развестись с <@{sp}>? Супруга об этом известят публично.",
                                   view=ConfirmView(i.user.id, do), ephemeral=True, allowed_mentions=NOMENTION)
 
 
@@ -4870,11 +5000,11 @@ async def cmd_fm_divorce(i: discord.Interaction):
 async def cmd_fm_unbestie(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     other = link_remove(cfg, "bestie", i.user.id)
     if other is None:
-        return await i.response.send_message("ℹ️ У вас нет лучшего друга.", ephemeral=True)
-    await i.response.send_message(f"💔 Вы больше не лучшие друзья с <@{other}>.", ephemeral=True, allowed_mentions=NOMENTION)
+        return await say(i, "ℹ️ У вас нет лучшего друга.", ephemeral=True)
+    await say(i, f"💔 Вы больше не лучшие друзья с <@{other}>.", ephemeral=True, allowed_mentions=NOMENTION)
 
 
 @fm.command(name="disown", description="Разорвать связь родитель и ребёнок (с вашим родителем или ребёнком)")
@@ -4882,7 +5012,7 @@ async def cmd_fm_unbestie(i: discord.Interaction):
 async def cmd_fm_disown(i: discord.Interaction, user: discord.Member):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     f = fam(cfg)
     me, other = i.user.id, user.id
     if other in parents_of(cfg, me):
@@ -4896,9 +5026,9 @@ async def cmd_fm_disown(i: discord.Interaction, user: discord.Member):
             f["parents"].pop(str(other))
         text = f"<@{other}> больше не ваш приёмный ребёнок."
     else:
-        return await i.response.send_message("ℹ️ Между вами нет связи «родитель и ребёнок».", ephemeral=True)
+        return await say(i, "ℹ️ Между вами нет связи «родитель и ребёнок».", ephemeral=True)
     bot.store.save()
-    await i.response.send_message(f"💔 {text}", ephemeral=True, allowed_mentions=NOMENTION)
+    await say(i, f"💔 {text}", ephemeral=True, allowed_mentions=NOMENTION)
 
 
 @fm.command(name="familytree", description="Посмотреть семейное древо")
@@ -4906,10 +5036,10 @@ async def cmd_fm_disown(i: discord.Interaction, user: discord.Member):
 async def cmd_fm_tree(i: discord.Interaction, user: Optional[discord.Member] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     t = user or i.user
     if not has_family(cfg, t.id):
-        return await i.response.send_message(
+        return await say(i, 
             f"🌱 У {short_name(t)} пока нет семьи. Начать можно с {cmd_mention('family marry')}, "
             f"{cmd_mention('family adopt')} или {cmd_mention('family bestie')}.", ephemeral=True)
     e = discord.Embed(title=f"🌳 Семейное древо: {short_name(t)}", colour=discord.Colour.green())
@@ -4923,7 +5053,7 @@ async def cmd_fm_tree(i: discord.Interaction, user: Optional[discord.Member] = N
     if extra:
         e.add_field(name="Ещё", value="\n".join(extra), inline=False)
     e.set_footer(text="⭐ — тот, чьё древо смотрим")
-    await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
+    await say(i, embed=e, allowed_mentions=NOMENTION)
 
 
 @fm.command(name="profile", description="Семейная карточка участника")
@@ -4931,7 +5061,7 @@ async def cmd_fm_tree(i: discord.Interaction, user: Optional[discord.Member] = N
 async def cmd_fm_profile(i: discord.Interaction, user: Optional[discord.Member] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     t = user or i.user
     f = fam(cfg)
     e = discord.Embed(title=f"👪 {short_name(t)}", colour=discord.Colour.from_rgb(235, 140, 200))
@@ -4951,7 +5081,7 @@ async def cmd_fm_profile(i: discord.Interaction, user: Optional[discord.Member] 
     e.add_field(name="🎁 Подарки", value=(f"Получено: {sum(got.get('got', {}).values())} · подарено: {got.get('sent', 0)}\n"
                                           f"Коллекция: {cmd_mention('family gifts')}") if got else "Пока без подарков", inline=False)
     e.set_footer(text="Семейное древо: /family familytree")
-    await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
+    await say(i, embed=style_section(e, i.guild_id, "family"), allowed_mentions=NOMENTION)
 
 
 @fm.command(name="compatibility", description="Проверить совместимость с участником")
@@ -4959,8 +5089,8 @@ async def cmd_fm_profile(i: discord.Interaction, user: Optional[discord.Member] 
 async def cmd_fm_compat(i: discord.Interaction, user: discord.Member, user2: Optional[discord.Member] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
-    await i.response.send_message(embed=compat_embed(i.guild, cfg, user2 or i.user, user), allowed_mentions=NOMENTION)
+        return await say(i, err, ephemeral=True)
+    await say(i, embed=compat_embed(i.guild, cfg, user2 or i.user, user), allowed_mentions=NOMENTION)
 
 
 @fm.command(name="ship", description="Создать шуточный шип из двух участников")
@@ -4968,8 +5098,8 @@ async def cmd_fm_compat(i: discord.Interaction, user: discord.Member, user2: Opt
 async def cmd_fm_ship(i: discord.Interaction, user1: discord.Member, user2: discord.Member):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
-    await i.response.send_message(embed=compat_embed(i.guild, cfg, user1, user2, ship=True), allowed_mentions=NOMENTION)
+        return await say(i, err, ephemeral=True)
+    await say(i, embed=compat_embed(i.guild, cfg, user1, user2, ship=True), allowed_mentions=NOMENTION)
 
 
 def today(cfg: dict) -> str:
@@ -4987,10 +5117,10 @@ async def cmd_fm_ring(i: discord.Interaction, style: Optional[app_commands.Choic
                       engraving: Optional[app_commands.Range[str, 1, 30]] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     sp = spouse_of(cfg, i.user.id)
     if not sp:
-        return await i.response.send_message(f"ℹ️ Кольцо бывает только у супругов. Начать можно с {cmd_mention('family marry')}.",
+        return await say(i, f"ℹ️ Кольцо бывает только у супругов. Начать можно с {cmd_mention('family marry')}.",
                                              ephemeral=True)
     f = fam(cfg)
     changed = []
@@ -5011,7 +5141,7 @@ async def cmd_fm_ring(i: discord.Interaction, style: Optional[app_commands.Choic
                       + ("" if changed else " · сменить: /family ring"))
     if changed:
         e.title = f"{emoji} Кольцо обновлено: {name}"
-    await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
+    await say(i, embed=e, allowed_mentions=NOMENTION)
 
 
 @fm.command(name="gift", description="Подарить подарок участнику")
@@ -5021,20 +5151,20 @@ async def cmd_fm_gift(i: discord.Interaction, user: discord.Member, item: app_co
                       message: Optional[app_commands.Range[str, 1, 150]] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     f = fam(cfg)
     limit = f["gift_limit"]
     if limit <= 0:
-        return await i.response.send_message("ℹ️ Подарки на этом сервере выключены.", ephemeral=True)
+        return await say(i, "ℹ️ Подарки на этом сервере выключены.", ephemeral=True)
     if user.bot:
-        return await i.response.send_message("🤖 Боты подарки не принимают: у них нет ни рук, ни карманов.", ephemeral=True)
+        return await say(i, "🤖 Боты подарки не принимают: у них нет ни рук, ни карманов.", ephemeral=True)
     if user.id == i.user.id:
-        return await i.response.send_message("🎁 Дарить подарки самому себе грустно. Выберите кого-нибудь ещё!", ephemeral=True)
+        return await say(i, "🎁 Дарить подарки самому себе грустно. Выберите кого-нибудь ещё!", ephemeral=True)
     day = today(cfg)
     used = f["gift_day"].get(str(i.user.id), {})
     n = used.get("n", 0) if used.get("day") == day else 0
     if n >= limit:
-        return await i.response.send_message(
+        return await say(i, 
             f"ℹ️ На сегодня подарки закончились ({limit} в сутки). Завтра можно снова!", ephemeral=True)
     emoji, name, flavor = GIFTS[item.value]
     f["gift_day"][str(i.user.id)] = {"day": day, "n": n + 1}
@@ -5054,7 +5184,7 @@ async def cmd_fm_gift(i: discord.Interaction, user: discord.Member, item: app_co
                       description=f"<@{a}> дарит <@{b}>:\n# {emoji} {name}\n*{flavor}*"
                                   + (f"\n\n> {message.strip()}" if message else "") + (f"\n\n{bonus}" if bonus else ""))
     e.set_footer(text=f"Подарков у дарителя сегодня: {n + 1} из {limit} · у получателя в коллекции: {sum(g['got'].values())}")
-    await i.response.send_message(content=f"<@{b}>", embed=e, allowed_mentions=discord.AllowedMentions(users=[user]))
+    await say(i, content=f"<@{b}>", embed=e, allowed_mentions=discord.AllowedMentions(users=[user]))
 
 
 @fm.command(name="gifts", description="Коллекция подарков участника")
@@ -5062,11 +5192,11 @@ async def cmd_fm_gift(i: discord.Interaction, user: discord.Member, item: app_co
 async def cmd_fm_gifts(i: discord.Interaction, user: Optional[discord.Member] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := family_gate(i, cfg)):
-        return await i.response.send_message(err, ephemeral=True)
+        return await say(i, err, ephemeral=True)
     t = user or i.user
     g = fam(cfg)["gifts"].get(str(t.id))
     if not g or not (g["got"] or g["sent"]):
-        return await i.response.send_message(
+        return await say(i, 
             f"📦 У {short_name(t)} пока пусто. Исправить можно командой {cmd_mention('family gift')}.", ephemeral=True)
     total = sum(g["got"].values())
     e = discord.Embed(title=f"🎁 Подарки: {short_name(t)}", colour=discord.Colour.from_rgb(250, 160, 190))
@@ -5081,7 +5211,7 @@ async def cmd_fm_gifts(i: discord.Interaction, user: Optional[discord.Member] = 
         e.add_field(name="Последние подарки", value="\n".join(
             f"{GIFTS[x['item']][0]} от <@{x['from']}> · <t:{x['ts']}:d>" + (f" — «{x['msg']}»" if x.get("msg") else "")
             for x in reversed(g["recent"][-5:]))[:1024], inline=False)
-    await i.response.send_message(embed=e, allowed_mentions=NOMENTION)
+    await say(i, embed=e, allowed_mentions=NOMENTION)
 
 
 @fm.command(name="settings", description="Настройки семейных команд: включить, канал, лимит подарков (для управляющих)")
@@ -5094,7 +5224,7 @@ async def cmd_fm_settings(i: discord.Interaction, enabled: Optional[bool] = None
     cfg = bot.store.cfg(i.guild_id)
     f = fam(cfg)
     if enabled is None and channel is None and not anywhere and gift_limit is None:
-        return await i.response.send_message(
+        return await say(i, 
             f"**Семейные команды:** {'включены' if f['enabled'] else 'выключены'}\n"
             f"**Канал:** {'<#%d>' % f['channel'] if f['channel'] else 'любой'}\n"
             f"**Подарков в сутки на участника:** {f['gift_limit'] if f['gift_limit'] else 'выключены'}\n"
@@ -5102,7 +5232,7 @@ async def cmd_fm_settings(i: discord.Interaction, enabled: Optional[bool] = None
             f"**подарено:** {f['gifts_total']} · **ожидающих предложений:** {len(f['proposals'])}", ephemeral=True)
     ok, text = ann_decision(i.user, cfg, "family_settings")
     if not ok:
-        return await i.response.send_message(text, ephemeral=True)
+        return await say(i, text, ephemeral=True)
     if enabled is not None:
         f["enabled"] = enabled
     if channel is not None:
@@ -5114,7 +5244,7 @@ async def cmd_fm_settings(i: discord.Interaction, enabled: Optional[bool] = None
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "settings", "Изменены настройки семейных команд (`/family settings`)",
                 is_creator(i.user) and not ann_decision(i.user, cfg, "family_settings", False)[0])
-    await i.response.send_message("✅ Настройки сохранены. Посмотреть: `/family settings` без параметров.", ephemeral=True)
+    await say(i, "✅ Настройки сохранены. Посмотреть: `/family settings` без параметров.", ephemeral=True)
 
 
 @fm.command(name="reset", description="Стереть все семейные связи участника (для управляющих)")
@@ -5123,18 +5253,19 @@ async def cmd_fm_reset(i: discord.Interaction, user: discord.Member):
     cfg = bot.store.cfg(i.guild_id)
     ok, text = ann_decision(i.user, cfg, "family_settings")
     if not ok:
-        return await i.response.send_message(text, ephemeral=True)
+        return await say(i, text, ephemeral=True)
     reset_user(cfg, user.id)
     await audit(i.guild, cfg, i.user.id, "settings", f"Сброшены семейные связи участника {user.mention}",
                 is_creator(i.user) and not ann_decision(i.user, cfg, "family_settings", False)[0])
-    await i.response.send_message(f"✅ Семейные связи {user.mention} стёрты: брак, дружба, родители и дети, предложения.",
+    await say(i, f"✅ Семейные связи {user.mention} стёрты: брак, дружба, родители и дети, предложения.",
                                   ephemeral=True, allowed_mentions=NOMENTION)
 
 
-# ───────────────────────────── дань (/tax) ─────────────────────────────
-# На каждую дату объявления («неделю дани») участник должен быть покрыт: предоплатой, заявкой, поданной вовремя,
+# ───────────────────────────── налог (/tax) ─────────────────────────────
+# На каждую дату объявления («налоговую неделю») участник должен быть покрыт: предоплатой, заявкой, поданной вовремя,
 # или освобождением. prepaid — оплаченные вперёд недели, debt — неоплаченные, level — 0/1/2 (предупреждение).
-TAX_ACTIONS = {"review": "Подтверждать оплату дани", "manage": "Вносить оплату вручную и освобождать от дани"}
+TAX_ACTIONS = {"review": "Подтверждать оплату налога", "manage": "Вносить оплату вручную и освобождать от налога"}
+WEEKDAY_NAMES = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 TAX_MAX_REQUESTS = 200          # сколько рассмотренных заявок хранить
 
 
@@ -5199,7 +5330,7 @@ def tax_lists(guild: discord.Guild, cfg: dict, cycle: str) -> dict:
 
 
 def tax_cycle(cfg: dict) -> str:
-    """Ближайшая ещё не подведённая неделя дани."""
+    """Ближайшая ещё не подведённая налоговая неделя."""
     d = upcoming(cfg).date()
     if cfg["tax"]["last_cycle"] == d.isoformat():
         d += timedelta(days=7)
@@ -5239,22 +5370,22 @@ async def tax_apply_roles(guild: discord.Guild, cfg: dict, uid: int) -> Optional
                     # сначала запоминаем: даже при сбое ранг не потеряется
                     r["ranks"] = list(dict.fromkeys(r["ranks"] + [x.id for x in ranks]))
                     bot.store.save()
-                    await member.remove_roles(*ranks, reason="Дань не внесена")
+                    await member.remove_roles(*ranks, reason="Налог не внесён")
             other = penalty[3 - r["level"]]
             if other and other.id in have:
-                await member.remove_roles(other, reason="Дань: смена предупреждения")
+                await member.remove_roles(other, reason="Налог: смена предупреждения")
             role = penalty[r["level"]]
             if role is None:
                 return f"<@{uid}>: штрафная роль №{r['level']} не найдена"
             if role.id not in have:
-                await member.add_roles(role, reason="Дань не внесена")
+                await member.add_roles(role, reason="Налог не внесён")
         else:
             old = [x for x in penalty.values() if x and x.id in have]
             if old:
-                await member.remove_roles(*old, reason="Долг по дани погашен")
+                await member.remove_roles(*old, reason="Долг по налогу погашен")
             back = [x for x in (guild.get_role(i) for i in r["ranks"]) if x]
             if back:
-                await member.add_roles(*back, reason="Возврат ранга: долг по дани погашен")
+                await member.add_roles(*back, reason="Возврат ранга: долг по налогу погашен")
             r["ranks"] = []
             bot.store.save()
     except discord.HTTPException:
@@ -5266,8 +5397,8 @@ async def tax_report(guild: discord.Guild, cfg: dict, problems: list):
     ch = guild.get_channel(cfg["tax"]["channel"] or 0)
     if problems and ch:
         try:
-            await ch.send(("⚠️ Дань: не удалось изменить роли. Выдайте их вручную.\n" + "\n".join(problems))[:2000],
-                          allowed_mentions=discord.AllowedMentions.none())
+            await ch.send(embed=card("⚠️ Налог: не удалось изменить роли. Выдайте их вручную.\n"
+                                     + "\n".join(problems), guild.id))
         except discord.HTTPException:
             log.warning("Не удалось сообщить о проблеме с ролями (guild %s)", guild.id)
 
@@ -5279,24 +5410,39 @@ async def tax_commit(guild: discord.Guild, cfg: dict, cycle: str, lists: dict):
         return
     listed = {u: lv for lv, f in ((1, "warn1"), (2, "warn2")) for u in lists[f]}
     penalized = []
+    snap = {"cycle": cycle, "paid": [], "unpaid": [], "pending": [], "exempt": [], "forgiven": []}
     for uid in dict.fromkeys(tax_payers(guild, cfg) + list(listed)):
         if tax_exempt(cfg, uid, cycle):
+            snap["exempt"].append(uid)
             continue
         r, pending = tax_rec(cfg, uid), tax_pending(cfg, uid)
         level = listed.get(uid, 0)
         if level:                      # в объявлении: долг соответствует объявленному предупреждению
             r["prepaid"], r["debt"], r["level"] = 0, level + pending, level
             penalized.append(uid)
+            snap["unpaid"].append(uid)
         elif r["prepaid"]:
             r["prepaid"] -= 1
+            snap["paid"].append(uid)
         else:                          # заявка на проверке покроет неделю; снятый вручную — прощён
             r["debt"] = min(r["debt"] + 1, pending) if pending else r["debt"]
+            snap["pending" if pending else "forgiven"].append(uid)
     t["last_cycle"] = cycle
+    counted = len(snap["paid"]) + len(snap["unpaid"]) + len(snap["pending"]) + len(snap["forgiven"])
+    records = [(int(u), r) for u, r in t["members"].items()]
+    snap.update(total=counted + len(snap["exempt"]), expected=counted * t["amount"],
+                covered=len(snap["paid"]) * t["amount"], income=t["income"],
+                debtors=[(u, r.get("level", 0), r["debt"] * t["amount"]) for u, r in records if r.get("debt")],
+                ahead=[(u, week_of(cfg, datetime.fromisoformat(cycle).date()
+                                   + timedelta(days=7 * r["prepaid"]))[1].isoformat())
+                       for u, r in records if r.get("prepaid")])
+    t["report"], t["income"] = snap, 0
     bot.store.save()
     problems = [p for uid in penalized if (p := await tax_apply_roles(guild, cfg, uid))]
     bot.store.save()
-    await audit(guild, cfg, 0, "tax", f"Дань за {cycle} подведена: предупреждений {len(penalized)}")
+    await audit(guild, cfg, 0, "tax", f"Налог за {cycle} подведён: предупреждений {len(penalized)}")
     await tax_report(guild, cfg, problems)
+    await tax_send_report(guild, cfg)
 
 
 async def tax_refresh_collect(guild: discord.Guild, cfg: dict, uid: int):
@@ -5346,16 +5492,54 @@ def tax_status(cfg: dict, uid: int) -> str:
         lines.append(f"🔴 Долг: **{money(cfg, r['debt'] * t['amount'])}**"
                      + (f" · предупреждение №{r['level']}" if r.get("level") else ""))
     elif r.get("prepaid"):
-        last = day + timedelta(days=7 * (r["prepaid"] - 1))
-        lines.append(f"🟢 Оплачено до **{last:%d.%m.%Y}** включительно (недель вперёд: {r['prepaid']})")
+        lines.append(f"🟢 Оплачено до **{tax_paid_until(cfg, uid):%d.%m.%Y}** включительно "
+                     f"(недель: {r['prepaid']})")
     else:
-        lines.append(f"🟡 К оплате за {day:%d.%m}: **{money(cfg, t['amount'])}**")
+        lines.append(f"🟡 К оплате за неделю {fmt_week(cfg, day)}: **{money(cfg, t['amount'])}**")
     if tax_exempt(cfg, uid, cycle):
         lines.append("🏖 Освобождение: " + ("постоянно" if r["exempt"] == "forever"
                                           else f"до {datetime.fromisoformat(r['exempt']):%d.%m.%Y}"))
     if tax_pending(cfg, uid):
         lines.append(f"🧾 На проверке недель: {tax_pending(cfg, uid)}")
     return "\n".join(lines)
+
+
+def tax_embed(cfg: dict, member, guild_id: Optional[int] = None) -> discord.Embed:
+    t, r = cfg["tax"], cfg["tax"]["members"].get(str(member.id), {})
+    cycle = tax_cycle(cfg)
+    day = datetime.fromisoformat(cycle).date()
+    debt, ahead, pending = r.get("debt", 0), r.get("prepaid", 0), tax_pending(cfg, member.id)
+    if tax_exempt(cfg, member.id, cycle):
+        state, colour = "🏖 Освобождён от налога", discord.Colour.blurple()
+    elif debt:
+        state, colour = "🔴 Есть долг", discord.Colour.from_rgb(237, 66, 69)
+    elif ahead:
+        state, colour = "🟢 Оплачено", discord.Colour.from_rgb(67, 181, 129)
+    else:
+        state, colour = "🟡 Ждёт оплаты", discord.Colour.from_rgb(250, 166, 26)
+    e = discord.Embed(title=f"💰 Налог · {member.display_name}", colour=colour,
+                      description=f"<@{member.id}>\n**{state}**")
+    e.set_thumbnail(url=member.display_avatar.url)
+    e.add_field(name="📅 Ближайшая неделя", value=fmt_week(cfg, day))
+    if debt:
+        e.add_field(name="💸 Долг", value=f"**{money(cfg, debt * t['amount'])}**")
+        if r.get("level"):
+            e.add_field(name="⚠️ Предупреждение", value=f"№{r['level']}")
+    elif ahead:
+        e.add_field(name="✅ Оплачено до", value=f"**{tax_paid_until(cfg, member.id):%d.%m.%Y}**")
+        e.add_field(name="📦 Оплачено недель", value=str(ahead))
+    else:
+        e.add_field(name="💵 К оплате", value=f"**{money(cfg, t['amount'])}**")
+    if pending:
+        e.add_field(name="🧾 На проверке", value=f"{pending} нед.")
+    if tax_exempt(cfg, member.id, cycle):
+        e.add_field(name="🏖 Освобождение", value="постоянно" if r["exempt"] == "forever"
+                    else f"до {datetime.fromisoformat(r['exempt']):%d.%m.%Y}")
+    if not ahead:
+        e.add_field(name="💳 Оплатить", value=cmd_mention("tax pay", guild_id), inline=False)
+    kind = {"🔴": "error", "🟢": "success", "🟡": "warning"}.get(state[0], "info")
+    e.colour = style_colour(guild_id, kind, e.colour)
+    return polish(style_section(e, guild_id, "tax", recolour=False), guild_id)
 
 
 def tax_missing(cfg: dict) -> list:
@@ -5365,7 +5549,7 @@ def tax_missing(cfg: dict) -> list:
     return [n for n, v in need if not v]
 
 
-tx = app_commands.Group(name="tax", description="Еженедельная дань: оплата, предоплата, долги", guild_only=True)
+tx = app_commands.Group(name="tax", description="Еженедельный налог: оплата, предоплата, долги", guild_only=True)
 
 
 class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<act>ok|no):(?P<rid>\d+)"):
@@ -5391,11 +5575,12 @@ class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<ac
         elif q["user"] == i.user.id and cfg["fines"]["self_review"] and not privileged(i.user, cfg):
             deny = "🚫 Свою оплату подтверждать нельзя."
         if deny:
-            return await i.response.send_message(deny, ephemeral=True)
+            return await say(i, deny, ephemeral=True)
         ok, uid = self.act == "ok", q["user"]
         q.update(status="ok" if ok else "no", by=i.user.id)
         r = tax_rec(cfg, uid)
         if ok:
+            cfg["tax"]["income"] += q.get("sum", q["weeks"] * cfg["tax"]["amount"])
             tax_apply_payment(cfg, uid, q["weeks"])
         elif r["debt"] > tax_pending(cfg, uid):      # неделя уже прошла, а оплата не подтвердилась
             r["level"] = min(2, r["debt"] - tax_pending(cfg, uid))
@@ -5409,38 +5594,45 @@ class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<ac
         bot.store.save()
         await tax_refresh_collect(i.guild, cfg, uid)
         await audit(i.guild, cfg, i.user.id, "tax",
-                    f"Оплата дани <@{uid}> ({q['weeks']} нед.) {'подтверждена' if ok else 'отклонена'}")
+                    f"Оплата налога <@{uid}> ({q['weeks']} нед.) {'подтверждена' if ok else 'отклонена'}")
         await tax_report(i.guild, cfg, [problem] if problem else [])
         member = await resolve_member(i.guild, uid)
         if member and cfg["fines"]["notify_dm"] and uid not in cfg["fines"]["dm_off"]:
             try:
-                await member.send(f"{'✅ Оплата дани подтверждена' if ok else '✖️ Оплата дани отклонена'} "
-                                  f"на сервере «{i.guild.name}».\n{tax_status(cfg, uid)}")
+                note = tax_embed(cfg, member, i.guild_id)
+                note.title = "✅ Оплата налога подтверждена" if ok else "✖️ Оплата налога отклонена"
+                note.set_footer(text=f"Сервер «{i.guild.name}»")
+                await member.send(embed=note)
             except discord.HTTPException:
                 pass
 
 
-@tx.command(name="pay", description="Отчёт-вложение: оплата дани за одну или несколько недель")
+@tx.command(name="pay", description="Отчёт-вложение: оплата налога за одну или несколько недель")
 @app_commands.describe(weeks="За сколько недель внесены деньги", proof="Скриншот перевода", comment="Комментарий")
 async def cmd_tax_pay(i: discord.Interaction, weeks: app_commands.Range[int, 1, 520], proof: discord.Attachment,
                       comment: Optional[app_commands.Range[str, 1, 300]] = None):
+    await submit_tax(i, weeks, proof, comment)
+
+
+async def submit_tax(i: discord.Interaction, weeks: int, proof: discord.Attachment, comment: Optional[str]):
     cfg = bot.store.cfg(i.guild_id)
     t = cfg["tax"]
     ch = i.guild.get_channel(t["channel"] or 0)
     if not t["enabled"] or ch is None:
-        return await i.response.send_message("ℹ️ Учёт дани не включён или не задан канал заявок.", ephemeral=True)
+        return await say(i, "ℹ️ Учёт налога не включён или не задан канал заявок.", ephemeral=True)
     if not (proof.content_type or "").startswith("image/"):
-        return await i.response.send_message("❌ Приложите скриншот (картинку).", ephemeral=True)
+        return await say(i, "❌ Приложите скриншот (картинку).", ephemeral=True)
     owed = tax_rec(cfg, i.user.id)["debt"] - tax_pending(cfg, i.user.id)
     if weeks < owed:
-        return await i.response.send_message(
+        return await say(i, 
             f"❌ Долг нужно погасить целиком: минимум {owed} нед. ({money(cfg, owed * t['amount'])}).", ephemeral=True)
     await i.response.defer(ephemeral=True)
+    covers = tax_coverage(cfg, i.user.id, weeks, tax_pending(cfg, i.user.id))
     rid = t["next_id"]
     t["next_id"] += 1
-    e = discord.Embed(title=f"💰 Оплата дани №{rid}", colour=discord.Colour.gold(),
+    e = discord.Embed(title=f"💰 Оплата налога №{rid}", colour=discord.Colour.gold(),
                       description=f"<@{i.user.id}>\n**{weeks} нед. · {money(cfg, weeks * t['amount'])}**"
-                                  + (f"\n{comment}" if comment else ""))
+                                  + f"\n📅 Закроет: {covers}" + (f"\n💬 {comment}" if comment else ""))
     view = discord.ui.View(timeout=None)
     view.add_item(TaxButton("ok", rid))
     view.add_item(TaxButton("no", rid))
@@ -5452,29 +5644,31 @@ async def cmd_tax_pay(i: discord.Interaction, weeks: app_commands.Range[int, 1, 
         await ch.send(ping or None, embed=e, file=file, view=view,
                       allowed_mentions=discord.AllowedMentions(roles=True, users=True))
     except discord.HTTPException as ex:
-        return await i.followup.send(f"❌ Не удалось отправить заявку: {ex}", ephemeral=True)
-    t["requests"][str(rid)] = {"user": i.user.id, "weeks": weeks, "status": "pending", "ts": int(time.time())}
+        return await follow(i, f"❌ Не удалось отправить заявку: {ex}", ephemeral=True)
+    t["requests"][str(rid)] = {"user": i.user.id, "weeks": weeks, "status": "pending", "ts": int(time.time()),
+                               "sum": weeks * t["amount"]}
     done = [k for k, q in t["requests"].items() if q["status"] != "pending"]
     for k in done[:-TAX_MAX_REQUESTS]:
         del t["requests"][k]
     bot.store.save()
     await tax_refresh_collect(i.guild, cfg, i.user.id)
-    await i.followup.send(f"✅ Заявка №{rid} отправлена на проверку: {weeks} нед.", ephemeral=True)
+    await follow(i, f"✅ Заявка №{rid} отправлена на проверку: {weeks} нед.\n📅 {covers}", ephemeral=True)
 
 
-@tx.command(name="me", description="Моя дань: до какой даты оплачено и есть ли долг")
+@tx.command(name="me", description="Мой налог: до какой даты оплачено и есть ли долг")
 async def cmd_tax_me(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not cfg["tax"]["enabled"]:
-        return await i.response.send_message("ℹ️ Учёт дани не включён.", ephemeral=True)
-    await i.response.send_message(tax_status(cfg, i.user.id), ephemeral=True)
+        return await say(i, "ℹ️ Учёт налога не включён.", ephemeral=True)
+    await say(i, view=tax_card(cfg, i.user, i.guild_id), ephemeral=True,
+              allowed_mentions=discord.AllowedMentions.none())
 
 
 @tx.command(name="list", description="Кто оплатил, кто должен и кто оплатил наперёд")
 async def cmd_tax_list(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not (tax_ok(i.user, cfg, "review") or tax_ok(i.user, cfg, "manage")):
-        return await i.response.send_message(tax_deny(cfg, "review"), ephemeral=True)
+        return await say(i, tax_deny(cfg, "review"), ephemeral=True)
     cycle = tax_cycle(cfg)
     groups = {"🔴 Не оплатили": [], "🧾 На проверке": [], "🟢 Оплачено": [], "🏖 Освобождены": []}
     for uid in tax_payers(i.guild, cfg):
@@ -5487,7 +5681,7 @@ async def cmd_tax_list(i: discord.Interaction):
             groups["🧾 На проверке"].append(f"<@{uid}>")
         else:
             groups["🟢 Оплачено"].append(f"<@{uid}> (+{r.get('prepaid', 0)})")
-    e = discord.Embed(title=f"💰 Дань за {datetime.fromisoformat(cycle):%d.%m.%Y}", colour=discord.Colour.gold())
+    e = discord.Embed(title=f"💰 Налог за неделю {fmt_week(cfg, datetime.fromisoformat(cycle).date())}", colour=discord.Colour.gold())
     for name, rows in groups.items():
         text, n = "", 0
         for row in rows:
@@ -5497,7 +5691,7 @@ async def cmd_tax_list(i: discord.Interaction):
         if n < len(rows):
             text += f"…и ещё {len(rows) - n}"
         e.add_field(name=f"{name}: {len(rows)}", value=text or "—", inline=False)
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @tx.command(name="add", description="Зачесть недели вручную (или снять ошибочные)")
@@ -5505,66 +5699,74 @@ async def cmd_tax_list(i: discord.Interaction):
 async def cmd_tax_add(i: discord.Interaction, user: discord.Member, weeks: app_commands.Range[int, -520, 520]):
     cfg = bot.store.cfg(i.guild_id)
     if not tax_ok(i.user, cfg, "manage"):
-        return await i.response.send_message(tax_deny(cfg, "manage"), ephemeral=True)
+        return await say(i, tax_deny(cfg, "manage"), ephemeral=True)
     if user.id == i.user.id and cfg["fines"]["self_review"] and not privileged(i.user, cfg):
-        return await i.response.send_message("🚫 Менять свою дань вручную нельзя.", ephemeral=True)
+        return await say(i, "🚫 Менять свой налог вручную нельзя.", ephemeral=True)
     if weeks == 0 or user.bot:
-        return await i.response.send_message("❌ Укажите участника (не бота) и число недель, кроме нуля.", ephemeral=True)
+        return await say(i, "❌ Укажите участника (не бота) и число недель, кроме нуля.", ephemeral=True)
     await i.response.defer(ephemeral=True)
     tax_apply_payment(cfg, user.id, weeks)
+    cfg["tax"]["income"] += weeks * cfg["tax"]["amount"]
     bot.store.save()
     problem = await tax_apply_roles(i.guild, cfg, user.id)
     bot.store.save()
     await tax_refresh_collect(i.guild, cfg, user.id)
-    await audit(i.guild, cfg, i.user.id, "tax", f"Дань <@{user.id}>: вручную {weeks:+d} нед.")
-    await i.followup.send(f"✅ {user.mention}\n{tax_status(cfg, user.id)}" + (f"\n⚠️ {problem}" if problem else ""),
-                          ephemeral=True)
+    await audit(i.guild, cfg, i.user.id, "tax", f"Налог <@{user.id}>: вручную {weeks:+d} нед.")
+    e = tax_embed(cfg, user, i.guild_id)
+    e.add_field(name="✏️ Изменение", value=f"{'Зачтено' if weeks > 0 else 'Снято'} недель: **{abs(weeks)}**"
+                                          + (f"\n⚠️ {problem}" if problem else ""), inline=False)
+    await follow(i, embed=e, ephemeral=True)
 
 
-@tx.command(name="exempt", description="Освободить участника от дани на срок или постоянно")
+@tx.command(name="exempt", description="Освободить участника от налога на срок или постоянно")
 @app_commands.describe(user="Кого", weeks="На сколько недель (0 — отменить освобождение)", forever="Навсегда")
 async def cmd_tax_exempt(i: discord.Interaction, user: discord.Member,
                          weeks: app_commands.Range[int, 0, 520] = 0, forever: bool = False):
     cfg = bot.store.cfg(i.guild_id)
     if not tax_ok(i.user, cfg, "manage"):
-        return await i.response.send_message(tax_deny(cfg, "manage"), ephemeral=True)
+        return await say(i, tax_deny(cfg, "manage"), ephemeral=True)
     if user.id == i.user.id and cfg["fines"]["self_review"] and not privileged(i.user, cfg):
-        return await i.response.send_message("🚫 Освободить самого себя нельзя.", ephemeral=True)
+        return await say(i, "🚫 Освободить самого себя нельзя.", ephemeral=True)
     r = tax_rec(cfg, user.id)
-    last = datetime.fromisoformat(tax_cycle(cfg)).date() + timedelta(days=7 * (weeks - 1))
+    last = week_of(cfg, datetime.fromisoformat(tax_cycle(cfg)).date() + timedelta(days=7 * (weeks - 1)))[1]
     r["exempt"] = "forever" if forever else (last.isoformat() if weeks else None)
     bot.store.save()
     text = "постоянно" if forever else (f"до {last:%d.%m.%Y}" if weeks else "отменено")
     await i.response.defer(ephemeral=True)
     await tax_refresh_collect(i.guild, cfg, user.id)
-    await audit(i.guild, cfg, i.user.id, "tax", f"Освобождение от дани <@{user.id}>: {text}")
-    await i.followup.send(f"✅ {user.mention}: освобождение {text}.", ephemeral=True)
+    await audit(i.guild, cfg, i.user.id, "tax", f"Освобождение от налога <@{user.id}>: {text}")
+    await follow(i, f"✅ {user.mention}: освобождение {text}.", ephemeral=True)
 
 
-@tx.command(name="settings", description="Настройки дани (без параметров — показать)")
-@app_commands.describe(enabled="Включить учёт дани", amount="Сумма за неделю", source="Откуда брать плательщиков",
+@tx.command(name="settings", description="Настройки налога (без параметров — показать)")
+@app_commands.describe(enabled="Включить учёт налога", amount="Сумма за неделю", source="Откуда брать плательщиков",
                        roster="Список составов (если источник — список)", role="Роль плательщиков (если источник — роль)",
                        role1="Штрафная роль №1", role2="Штрафная роль №2", rank_mode="Что делать с рангом",
-                       channel="Канал заявок на оплату")
+                       channel="Канал заявок на оплату", week_start="С какого дня начинается неделя",
+                       report_channel="Канал сводки (по умолчанию — канал заявок)")
 @app_commands.choices(source=[app_commands.Choice(name="Список /roster", value="roster"),
                               app_commands.Choice(name="Роль Discord", value="role")],
                       rank_mode=[app_commands.Choice(name="Снимать ранг и возвращать после оплаты", value="remove"),
-                                 app_commands.Choice(name="Оставлять ранг", value="keep")])
+                                 app_commands.Choice(name="Оставлять ранг", value="keep")],
+                      week_start=[app_commands.Choice(name=n, value=k) for k, n in enumerate(WEEKDAY_NAMES)])
 @app_commands.autocomplete(roster=roster_ac)
 async def cmd_tax_settings(i: discord.Interaction, enabled: Optional[bool] = None,
                            amount: Optional[app_commands.Range[int, 1, 1_000_000_000]] = None,
                            source: Optional[app_commands.Choice[str]] = None, roster: Optional[str] = None,
                            role: Optional[discord.Role] = None, role1: Optional[discord.Role] = None,
                            role2: Optional[discord.Role] = None, rank_mode: Optional[app_commands.Choice[str]] = None,
-                           channel: Optional[discord.TextChannel] = None):
+                           channel: Optional[discord.TextChannel] = None,
+                           week_start: Optional[app_commands.Choice[int]] = None,
+                           report_channel: Optional[discord.TextChannel] = None):
     cfg = bot.store.cfg(i.guild_id)
     ok, why = ann_decision(i.user, cfg, "tax_settings")
     if not ok:
-        return await i.response.send_message(why, ephemeral=True)
+        return await say(i, why, ephemeral=True)
     t = cfg["tax"]
     new = {"amount": amount, "source": source and source.value, "roster": roster, "role": role and role.id,
            "role1": role1 and role1.id, "role2": role2 and role2.id, "rank_mode": rank_mode and rank_mode.value,
-           "channel": channel and channel.id}
+           "channel": channel and channel.id, "week_start": week_start.value if week_start else None,
+           "report_channel": report_channel and report_channel.id}
     errors = []
     if roster is not None and roster not in cfg["rosters"]:
         errors.append("такого списка нет, выберите из подсказок")
@@ -5585,20 +5787,22 @@ async def cmd_tax_settings(i: discord.Interaction, enabled: Optional[bool] = Non
             t["enabled"] = enabled
         bot.store.save()
     if errors:
-        return await i.response.send_message("❌ " + "; ".join(errors) + ".", ephemeral=True)
+        return await say(i, "❌ " + "; ".join(errors) + ".", ephemeral=True)
     changed = enabled is not None or any(v is not None for v in new.values())
     name = cfg["rosters"].get(t["roster"] or "", {}).get("name", "не задан")
     who = f"список «{name}»" if t["source"] == "roster" else (f"роль <@&{t['role']}>" if t["role"] else "роль не задана")
     ref = lambda v, kind: f"<{kind}{v}>" if v else "не задано"
-    e = discord.Embed(title="💰 Настройки дани", colour=discord.Colour.gold(), description=(
+    e = discord.Embed(title="💰 Настройки налога", colour=discord.Colour.gold(), description=(
         f"**Учёт:** {'включён' if t['enabled'] else 'выключен'}\n**Сумма за неделю:** {money(cfg, t['amount'])}\n"
         f"**Плательщики:** {who}\n**Штрафные роли:** {ref(t['role1'], '@&')} · {ref(t['role2'], '@&')}\n"
         f"**Ранг:** {'снимается и возвращается' if t['rank_mode'] == 'remove' else 'остаётся'}\n"
         f"**Ранговые роли:** {' '.join(f'<@&{x}>' for x in t['rank_roles']) or 'не заданы'}\n"
-        f"**Канал заявок:** {ref(t['channel'], '#')}"))
+        f"**Канал заявок:** {ref(t['channel'], '#')}\n"
+        f"**Канал сводки:** {ref(t['report_channel'] or t['channel'], '#')}\n"
+        f"**Неделя начинается:** {WEEKDAY_NAMES[t['week_start']].lower()}"))
     if changed:
-        await audit(i.guild, cfg, i.user.id, "tax", "Изменены настройки дани")
-    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        await audit(i.guild, cfg, i.user.id, "tax", "Изменены настройки налога")
+    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @tx.command(name="ranks", description="Отметить роль как ранговую (снимается при долге)")
@@ -5607,14 +5811,14 @@ async def cmd_tax_ranks(i: discord.Interaction, role: discord.Role, enabled: boo
     cfg = bot.store.cfg(i.guild_id)
     ok, why = ann_decision(i.user, cfg, "tax_ranks")
     if not ok:
-        return await i.response.send_message(why, ephemeral=True)
+        return await say(i, why, ephemeral=True)
     t = cfg["tax"]
     if enabled and (not role.is_assignable() or role.id in (t["role1"], t["role2"])):
-        return await i.response.send_message("❌ Эту роль бот не сможет снимать, или она штрафная.", ephemeral=True)
+        return await say(i, "❌ Эту роль бот не сможет снимать, или она штрафная.", ephemeral=True)
     t["rank_roles"] = [x for x in t["rank_roles"] if x != role.id] + ([role.id] if enabled else [])
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "tax", f"Ранговая роль <@&{role.id}> {'добавлена' if enabled else 'убрана'}")
-    await i.response.send_message(f"✅ Роль {role.mention} {'добавлена в ранговые' if enabled else 'убрана из ранговых'}.",
+    await say(i, f"✅ Роль {role.mention} {'добавлена в ранговые' if enabled else 'убрана из ранговых'}.",
                                   ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -5626,15 +5830,307 @@ async def cmd_tax_access(i: discord.Interaction, action: app_commands.Choice[str
     cfg = bot.store.cfg(i.guild_id)
     ok, why = ann_decision(i.user, cfg, "tax_access")
     if not ok:
-        return await i.response.send_message(why, ephemeral=True)
+        return await say(i, why, ephemeral=True)
     acc = cfg["tax"]["access"][action.value]
     key = "roles" if isinstance(target, discord.Role) else "users"
     acc[key] = [x for x in acc[key] if x != target.id] + ([target.id] if enabled else [])
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "access",
-                f"Дань, «{action.name}»: {'выдан' if enabled else 'забран'} доступ {target.mention}")
-    await i.response.send_message(f"✅ «{action.name}»: {format_access(acc)}", ephemeral=True,
+                f"Налог, «{action.name}»: {'выдан' if enabled else 'забран'} доступ {target.mention}")
+    await say(i, f"✅ «{action.name}»: {format_access(acc)}", ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
+
+
+# ── недели
+
+
+def week_of(cfg: dict, day) -> tuple:
+    """(первый, последний день) налоговой недели, в которую попадает дата."""
+    start = day - timedelta(days=(day.weekday() - cfg["tax"]["week_start"]) % 7)
+    return start, start + timedelta(days=6)
+
+
+def fmt_week(cfg: dict, day) -> str:
+    a, b = week_of(cfg, day)
+    return f"{a:%d.%m}–{b:%d.%m.%Y}"
+
+
+def tax_coverage(cfg: dict, uid: int, weeks: int, pending: int = 0) -> str:
+    """Какие недели закроет оплата: сначала долг, затем ближайшая неоплаченная и следующие."""
+    r = cfg["tax"]["members"].get(str(uid), {})
+    cycle = datetime.fromisoformat(tax_cycle(cfg)).date()
+    first = cycle + timedelta(days=7 * (r.get("prepaid", 0) + pending - r.get("debt", 0)))
+    return f"{week_of(cfg, first)[0]:%d.%m.%Y} – {week_of(cfg, first + timedelta(days=7 * (weeks - 1)))[1]:%d.%m.%Y}"
+
+
+def tax_paid_until(cfg: dict, uid: int):
+    ahead = cfg["tax"]["members"].get(str(uid), {}).get("prepaid", 0)
+    if not ahead:
+        return None
+    cycle = datetime.fromisoformat(tax_cycle(cfg)).date()
+    return week_of(cfg, cycle + timedelta(days=7 * (ahead - 1)))[1]
+
+
+# ── кнопки внутри карточки (Components V2)
+def boxed(embed: discord.Embed, buttons: list, top: Optional[str] = None) -> discord.ui.LayoutView:
+    """Превращает embed в карточку с кнопками внутри."""
+    ui = discord.ui
+    head = "\n".join(x for x in (f"## {embed.title}" if embed.title else "", embed.description or "") if x) or "\u200b"
+    box = ui.Container(accent_colour=embed.colour)
+    if embed.thumbnail.url:
+        box.add_item(ui.Section(ui.TextDisplay(head), accessory=ui.Thumbnail(embed.thumbnail.url)))
+    else:
+        box.add_item(ui.TextDisplay(head))
+    if embed.fields:
+        box.add_item(ui.Separator())
+        for f in embed.fields:
+            box.add_item(ui.TextDisplay(f"**{f.name}**\n{f.value}".replace("\n\u200b", "")))
+    if embed.image.url:
+        box.add_item(ui.MediaGallery(discord.MediaGalleryItem(embed.image.url)))
+    if buttons:
+        box.add_item(ui.Separator())
+        box.add_item(ui.ActionRow(*buttons))
+    if embed.footer.text:
+        box.add_item(ui.TextDisplay(f"-# {embed.footer.text}"))
+    view = ui.LayoutView(timeout=None)
+    if top:
+        view.add_item(ui.TextDisplay(top))
+    view.add_item(box)
+    return view
+
+
+TAX_MENU = {"pay": ("Оплатить налог", "💰", discord.ButtonStyle.success),
+            "me": ("Мой налог", "📅", discord.ButtonStyle.primary),
+            "fines": ("Мои штрафы", "💳", discord.ButtonStyle.secondary)}
+
+
+class TaxMenuButton(discord.ui.DynamicItem[discord.ui.Button], template=r"taxmenu:(?P<act>pay|me|fines)"):
+    def __init__(self, act: str):
+        label, emoji, style = TAX_MENU[act]
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=f"taxmenu:{act}"))
+        self.act = act
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(match["act"])
+
+    async def callback(self, i: discord.Interaction):
+        cfg = bot.store.cfg(i.guild_id)
+        if self.act == "fines":
+            embed, view = build_profile(i.guild, cfg, i.user.id, i.user, 0)
+            return await say(i, embed=embed, view=view, ephemeral=True)
+        if not cfg["tax"]["enabled"]:
+            return await say(i, "ℹ️ Учёт налога не включён.", ephemeral=True)
+        if self.act == "me":
+            return await say(i, view=tax_card(cfg, i.user, i.guild_id), ephemeral=True,
+                             allowed_mentions=discord.AllowedMentions.none())
+        if not HAS_FILE_UPLOAD:
+            return await say(i, f"ℹ️ Воспользуйтесь командой {cmd_mention('tax pay', i.guild_id)}.", ephemeral=True)
+        await i.response.send_modal(TaxPayModal())
+
+
+def tax_card(cfg: dict, member, guild_id: Optional[int] = None) -> discord.ui.LayoutView:
+    return boxed(tax_embed(cfg, member, guild_id), [TaxMenuButton("pay")])
+
+
+class TaxPayModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Оплата налога")
+        self.weeks = discord.ui.Label(text="За сколько недель", component=discord.ui.TextInput(
+            placeholder="Например: 1", max_length=3))
+        self.proof = _file_label("Скриншот перевода", True)
+        self.comment = _text_label("Комментарий", False, 300, "Необязательно")
+        for x in (self.weeks, self.proof, self.comment):
+            self.add_item(x)
+
+    async def on_submit(self, i: discord.Interaction):
+        raw = self.weeks.component.value.strip()
+        if not (raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 520):
+            return await say(i, "❌ Число недель — целое от 1 до 520.", ephemeral=True)
+        files = self.proof.component.values
+        if not files:
+            return await say(i, "❌ Приложите скриншот.", ephemeral=True)
+        await submit_tax(i, int(raw), files[0], self.comment.component.value or None)
+
+
+def announcement_message(cfg: dict, st: Optional[dict], guild: discord.Guild) -> dict:
+    """Аргументы отправки объявления: карточка с кнопками, а для очень длинных списков — обычный embed."""
+    content, embed = build_announcement(cfg, st, guild)
+    buttons = [TaxMenuButton("pay"), TaxMenuButton("me")] if cfg["tax"]["enabled"] else []
+    if cfg["fines"]["announce_hint"]:
+        buttons.append(TaxMenuButton("fines"))
+    if len(embed) + len(content or "") <= 3800:
+        return {"view": boxed(embed, buttons, content)}
+    view = discord.ui.View(timeout=None)
+    for b in buttons:
+        view.add_item(b)
+    return {"content": content, "embed": embed, "view": view}
+
+
+# ── сводка налогового дня
+def tax_report_embeds(cfg: dict, rep: dict) -> list:
+    day = datetime.fromisoformat(rep["cycle"]).date()
+    cash = lambda n: money(cfg, n)
+    head = discord.Embed(title="📊 Сводка налогового дня", colour=discord.Colour.gold(),
+                         description=f"**Неделя {fmt_week(cfg, day)}**")
+    for name, value in (("👥 Плательщиков", rep["total"]), ("✅ Оплатили", len(rep["paid"])),
+                        ("❌ Не оплатили", len(rep["unpaid"])), ("🧾 На проверке", len(rep["pending"])),
+                        ("🏖 Освобождены", len(rep["exempt"])), ("🤝 Прощены", len(rep["forgiven"])),
+                        ("💵 Должно было поступить", cash(rep["expected"])),
+                        ("✅ Закрыто за неделю", cash(rep["covered"])),
+                        ("📥 Принято оплат с прошлой сводки", cash(rep["income"])),
+                        ("🔴 Общий долг", cash(sum(x[2] for x in rep["debtors"])))):
+        head.add_field(name=name, value=str(value))
+    sections = [
+        ("🔴 Должники", [f"<@{u}> — {cash(owed)}" + (f" (№{lv})" if lv else " (на проверке)")
+                        for u, lv, owed in rep["debtors"]]),
+        ("✅ Оплатили эту неделю", [f"<@{u}>" for u in rep["paid"]]),
+        ("📦 Оплатили наперёд", [f"<@{u}> — до {datetime.fromisoformat(d):%d.%m.%Y}" for u, d in rep["ahead"]]),
+        ("🧾 Ждут проверки", [f"<@{u}>" for u in rep["pending"]]),
+        ("🏖 Освобождены", [f"<@{u}>" for u in rep["exempt"]]),
+        ("🤝 Прощены", [f"<@{u}>" for u in rep["forgiven"]]),
+    ]
+    embeds = [head]
+    for title, rows in sections:
+        chunks, text = [], ""
+        for row in rows:
+            if len(text) + len(row) > 1000:
+                chunks.append(text)
+                text = ""
+            text += row + "\n"
+        if text:
+            chunks.append(text)
+        for n, chunk in enumerate(chunks):
+            name = f"{title}: {len(rows)}" if n == 0 else f"{title} (продолжение)"
+            if len(embeds[-1].fields) >= 25 or len(embeds[-1]) + len(chunk) > 5500:
+                embeds.append(discord.Embed(colour=discord.Colour.gold()))
+            embeds[-1].add_field(name=name, value=chunk, inline=False)
+    return embeds
+
+
+async def tax_send_report(guild: discord.Guild, cfg: dict):
+    t = cfg["tax"]
+    ch = guild.get_channel(t["report_channel"] or t["channel"] or 0)
+    if not ch or not t["report"]:
+        return
+    try:
+        for e in tax_report_embeds(cfg, t["report"]):
+            await ch.send(embed=style_section(e, guild.id, "tax"), allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        log.warning("Не удалось отправить сводку по налогу (guild %s)", guild.id)
+
+
+@tx.command(name="report", description="Сводка последнего налогового дня")
+async def cmd_tax_report(i: discord.Interaction):
+    cfg = bot.store.cfg(i.guild_id)
+    if not (tax_ok(i.user, cfg, "review") or tax_ok(i.user, cfg, "manage")):
+        return await say(i, tax_deny(cfg, "review"), ephemeral=True)
+    if not cfg["tax"]["report"]:
+        return await say(i, "ℹ️ Сводки ещё нет: она появится после первого объявления.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    for e in tax_report_embeds(cfg, cfg["tax"]["report"]):
+        await follow(i, embed=style_section(e, i.guild_id, "tax"), ephemeral=True,
+                     allowed_mentions=discord.AllowedMentions.none())
+
+
+# ───────────────────────────── цвета и баннеры (/style) ─────────────────────────────
+STYLE_NAMES = {"success": "Успех", "error": "Отказ и ошибка", "warning": "Предупреждение", "info": "Обычное сообщение",
+               "tax": "Налог", "fines": "Штрафы", "family": "Семья"}
+STYLE_SECTIONS = ("tax", "fines", "family")     # разделы, у которых может быть баннер
+
+
+def style_colour(guild_id: Optional[int], kind: str, default: discord.Colour) -> discord.Colour:
+    value = bot.store.cfg(guild_id)["style"]["colours"].get(kind) if guild_id else None
+    return discord.Colour(int(value, 16)) if value else default
+
+
+def style_section(embed: discord.Embed, guild_id: Optional[int], kind: str, recolour: bool = True) -> discord.Embed:
+    """Оформление раздела. recolour=False — цвет несёт смысл (статус), меняется только баннер."""
+    if not guild_id:
+        return embed
+    if recolour:
+        embed.colour = style_colour(guild_id, kind, embed.colour)
+    url = bot.store.cfg(guild_id)["style"]["banners"].get(kind)
+    if url:
+        embed.set_image(url=url)
+    return embed
+
+
+sg = app_commands.Group(name="style", description="Цвета и баннеры сообщений бота", guild_only=True)
+
+
+async def style_gate(i: discord.Interaction) -> Optional[dict]:
+    cfg = bot.store.cfg(i.guild_id)
+    ok, why = ann_decision(i.user, cfg, "style")
+    if not ok:
+        await say(i, why, ephemeral=True)
+        return None
+    return cfg
+
+
+@sg.command(name="color", description="Цвет полосы для типа сообщений")
+@app_commands.describe(kind="Тип сообщений", colour="HEX, например #E74C3C (пусто — стандартный)")
+@app_commands.choices(kind=[app_commands.Choice(name=n, value=k) for k, n in STYLE_NAMES.items()])
+async def cmd_style_color(i: discord.Interaction, kind: app_commands.Choice[str], colour: Optional[str] = None):
+    if (cfg := await style_gate(i)) is None:
+        return
+    value = (colour or "").strip().lstrip("#").upper()
+    if value and not re.fullmatch(r"[0-9A-F]{6}", value):
+        return await say(i, "❌ Цвет — шесть символов HEX, например `#E74C3C`.", ephemeral=True)
+    if value:
+        cfg["style"]["colours"][kind.value] = value
+    else:
+        cfg["style"]["colours"].pop(kind.value, None)
+    bot.store.save()
+    await audit(i.guild, cfg, i.user.id, "settings", f"Цвет «{kind.name}»: {'#' + value if value else 'стандартный'}")
+    e = discord.Embed(description=f"✅ Цвет «{kind.name}»: {'#' + value if value else 'стандартный'}.",
+                      colour=style_colour(i.guild_id, kind.value, discord.Colour.blurple()))
+    await say(i, embed=e, ephemeral=True)
+
+
+@sg.command(name="banner", description="Картинка внизу карточек раздела")
+@app_commands.describe(section="Раздел", url="Постоянная прямая ссылка https:// на картинку (пусто — убрать)")
+@app_commands.choices(section=[app_commands.Choice(name=STYLE_NAMES[k], value=k) for k in STYLE_SECTIONS])
+async def cmd_style_banner(i: discord.Interaction, section: app_commands.Choice[str], url: Optional[str] = None):
+    if (cfg := await style_gate(i)) is None:
+        return
+    url = (url or "").strip()
+    if url and (not re.fullmatch(r"https://\S{4,500}", url)
+                or re.match(r"https://(cdn|media)\.discordapp\.(com|net)/", url)):
+        return await say(i, "❌ Нужна прямая ссылка `https://` на картинку. Ссылки на вложения Discord не подходят: "
+                            "они перестают работать примерно через сутки.", ephemeral=True)
+    if url:
+        cfg["style"]["banners"][section.value] = url
+    else:
+        cfg["style"]["banners"].pop(section.value, None)
+    bot.store.save()
+    await audit(i.guild, cfg, i.user.id, "settings", f"Баннер «{section.name}» {'задан' if url else 'убран'}")
+    e = discord.Embed(description=f"✅ Баннер «{section.name}» {'задан. Так он выглядит:' if url else 'убран.'}",
+                      colour=discord.Colour.blurple())
+    if url:
+        e.set_image(url=url)
+    await say(i, embed=e, ephemeral=True)
+
+
+@sg.command(name="show", description="Текущие цвета и баннеры")
+async def cmd_style_show(i: discord.Interaction):
+    if (cfg := await style_gate(i)) is None:
+        return
+    s = cfg["style"]
+    lines = [f"**{n}:** {'#' + s['colours'][k] if k in s['colours'] else 'стандартный цвет'}"
+             + (f" · [баннер]({s['banners'][k]})" if k in s["banners"] else "") for k, n in STYLE_NAMES.items()]
+    await say(i, embed=discord.Embed(title="🎨 Оформление", description="\n".join(lines),
+                                     colour=discord.Colour.blurple()), ephemeral=True)
+
+
+@sg.command(name="reset", description="Вернуть стандартные цвета и убрать баннеры")
+async def cmd_style_reset(i: discord.Interaction):
+    if (cfg := await style_gate(i)) is None:
+        return
+    cfg["style"] = {"colours": {}, "banners": {}}
+    bot.store.save()
+    await audit(i.guild, cfg, i.user.id, "settings", "Оформление сброшено")
+    await say(i, "✅ Вернул стандартное оформление.", ephemeral=True)
 
 
 # ───────────────────────────── справка (/help) ─────────────────────────────
@@ -5649,7 +6145,8 @@ HELP_CATEGORIES = {   # ключ: (значок, название, коротк�
     "roster": ("📚", "Списки составов", "Именованные списки с секциями, публикация в канал", discord.Colour.from_rgb(240, 200, 70)),
     "freeze": ("❄️", "Заморозка", "Запрет изменений для всех, кроме исключений", discord.Colour.from_rgb(120, 200, 245)),
     "fines": ("💸", "Штрафы", "Выписывание, оплата, обжалование, очередь, статистика", discord.Colour.from_rgb(230, 80, 80)),
-    "tax": ("💰", "Дань", "Оплата и предоплата, долги, штрафные роли", discord.Colour.from_rgb(220, 170, 40)),
+    "tax": ("💰", "Налог", "Оплата и предоплата, долги, штрафные роли", discord.Colour.from_rgb(220, 170, 40)),
+    "style": ("🎨", "Оформление", "Цвета и баннеры сообщений", discord.Colour.from_rgb(155, 89, 182)),
     "audit": ("📒", "Журнал", "Кто, когда и что менял", discord.Colour.from_rgb(150, 150, 165)),
     "cleanup": ("🧹", "Очистка хранилища", "Журнал, штрафы, кэши, автоочистка", discord.Colour.from_rgb(120, 200, 150)),
     "family": ("👪", "Семейные отношения", "Брак, кольца, подарки, усыновление, совместимость", discord.Colour.from_rgb(235, 140, 200)),
@@ -5690,17 +6187,25 @@ HELP_WHO = {   # ключ: (кому доступно словами, прове
 }
 
 HELP_COMMANDS = {   # категория -> [(команда, когда пригодится, пример, кто)]
+    "style": [
+        ('style color', 'Подобрать цвета под вашу семью.', '/style color kind:Налог colour:#F1C40F', 'manager'),
+        ('style banner', 'Добавить картинку в карточки раздела.',
+         '/style banner section:Налог url:https://example.com/banner.png', 'manager'),
+        ('style show', 'Посмотреть, что сейчас настроено.', '/style show', 'manager'),
+        ('style reset', 'Вернуть всё как было.', '/style reset', 'manager'),
+    ],
     "tax": [
         ('tax pay', 'Когда внесли деньги на счёт организации, за одну или несколько недель.',
          '/tax pay weeks:3 proof:(скриншот)', 'all'),
         ('tax me', 'Проверить, до какой даты оплачено и есть ли долг.', '/tax me', 'all'),
-        ('tax list', 'Перед днём дани: кто ещё не заплатил.', '/tax list', 'tax_staff'),
+        ('tax list', 'Перед налоговым днём: кто ещё не заплатил.', '/tax list', 'tax_staff'),
+        ('tax report', 'Итоги последнего налогового дня: суммы, должники, оплатившие.', '/tax report', 'tax_staff'),
         ('tax add', 'Деньги передали без заявки, или нужно исправить ошибку.',
          '/tax add user:@участник weeks:2', 'tax_manage'),
         ('tax exempt', 'Участник в отпуске или не должен платить.',
          '/tax exempt user:@участник weeks:2', 'tax_manage'),
         ('tax settings', 'Первая настройка: плательщики, роли, ранг, канал.',
-         '/tax settings source:Список channel:#дань', 'manager'),
+         '/tax settings source:Список channel:#налог', 'manager'),
         ('tax ranks', 'Указать, какие роли считаются рангами.', '/tax ranks role:@ранг', 'manager'),
         ('tax access', 'Назначить, кто проверяет оплату.', '/tax access action:Подтверждать target:@роль', 'manager'),
     ],
@@ -5990,7 +6495,7 @@ def build_help(user: discord.Member, cfg: dict, cat: str, page: int = 0):
             badge = " · ✅ доступно вам" if check(user, cfg) else " · 🔒 сейчас недоступно вам"
         e.add_field(
             name=f"/{path}",
-            value=(f"**{desc}**\n🎯 Когда пригодится: {purpose}\n🧩 Параметры: {params or 'нет'}\n"
+            value=(f"{cmd_mention(path, user.guild.id)}\n**{desc}**\n🎯 Когда пригодится: {purpose}\n🧩 Параметры: {params or 'нет'}\n"
                    f"💡 `{example}`\n👤 Кому: {label}{badge}")[:1024],
             inline=False)
     e.set_footer(text=f"Страница {page + 1}/{pages} · * — обязательный параметр" if pages > 1
@@ -6020,7 +6525,7 @@ class HelpSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"help:sel"
     async def callback(self, interaction: discord.Interaction):
         cfg = bot.store.cfg(interaction.guild_id)
         embed, view = build_help(interaction.user, cfg, self.item.values[0], 0)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await redraw(interaction, embed=embed, view=view)
 
 
 class HelpPageButton(discord.ui.DynamicItem[discord.ui.Button], template=r"help:p:(?P<cat>[a-z]+):(?P<page>\d+)"):
@@ -6036,9 +6541,9 @@ class HelpPageButton(discord.ui.DynamicItem[discord.ui.Button], template=r"help:
     async def callback(self, interaction: discord.Interaction):
         cfg = bot.store.cfg(interaction.guild_id)
         if self.cat not in HELP_CATEGORIES:
-            return await interaction.response.send_message("ℹ️ Такой категории больше нет. Откройте `/help` заново.", ephemeral=True)
+            return await say(interaction, "ℹ️ Такой категории больше нет. Откройте `/help` заново.", ephemeral=True)
         embed, view = build_help(interaction.user, cfg, self.cat, self.page)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await redraw(interaction, embed=embed, view=view)
 
 
 @bot.tree.command(name="help", description="Справка по командам бота: выберите категорию")
@@ -6049,7 +6554,7 @@ class HelpPageButton(discord.ui.DynamicItem[discord.ui.Button], template=r"help:
 async def cmd_help(i: discord.Interaction, category: app_commands.Choice[str]):
     cfg = bot.store.cfg(i.guild_id)
     embed, view = build_help(i.user, cfg, category.value, 0)
-    await i.response.send_message(embed=embed, view=view, ephemeral=True)
+    await say(i, embed=embed, view=view, ephemeral=True)
 
 
 def build_me(cfg: dict, member: discord.Member) -> discord.Embed:
@@ -6058,7 +6563,7 @@ def build_me(cfg: dict, member: discord.Member) -> discord.Embed:
     e.set_thumbnail(url=member.display_avatar.url)
 
     if cfg["tax"]["enabled"]:
-        e.add_field(name="💰 Дань", value=tax_status(cfg, uid), inline=False)
+        e.add_field(name="💰 Налог", value=tax_status(cfg, uid), inline=False)
 
     fines = user_fines(cfg, uid)
     due = [x for x in fines if x["status"] == "active"]
@@ -6113,7 +6618,7 @@ def build_me(cfg: dict, member: discord.Member) -> discord.Embed:
 @bot.tree.command(name="me", description="Моя карточка: штрафы, составы и семья")
 @app_commands.guild_only()
 async def cmd_me(i: discord.Interaction):
-    await i.response.send_message(embed=build_me(bot.store.cfg(i.guild_id), i.user), ephemeral=True,
+    await say(i, embed=build_me(bot.store.cfg(i.guild_id), i.user), ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
