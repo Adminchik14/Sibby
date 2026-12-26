@@ -37,7 +37,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "19.0"
+BOT_VERSION = "19.1"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -754,7 +754,7 @@ class CommunityBot(discord.Client):
         self.tree.add_command(tx)
         self.tree.add_command(sg)
         self.tree.add_command(ig)
-        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton, TaxMenuButton, IdeaButton, IdeaOpenButton)   # кнопки штрафов работают и после перезапуска бота
+        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton, TaxMenuButton, IdeaButton, IdeaOpenButton, WelcomeHelpButton)   # кнопки штрафов работают и после перезапуска бота
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
         log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
@@ -821,8 +821,13 @@ class CommunityBot(discord.Client):
                 self.guild_cmd_ids[guild.id] = found
 
     async def on_guild_join(self, guild: discord.Guild):
-        if SYNC_GUILDS:
-            await self.sync_guild(guild)
+        try:
+            # если глобальные команды удалены (/ann resync clear_global), новому серверу нужна своя копия
+            if SYNC_GUILDS or not await self.tree.fetch_commands():
+                await self.sync_guild(guild)
+        except discord.HTTPException:
+            log.exception("Не удалось проверить команды для «%s»", guild.name)
+        await send_welcome(guild)
 
 
 bot = CommunityBot()
@@ -1675,8 +1680,12 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
         parts = []
         for c in cmds:
             subs = [o.name for o in getattr(c, "options", []) if isinstance(o, app_commands.AppCommandGroup)]
-            parts.append(f"/{c.name}" + (f" ({len(subs)}: {', '.join(subs)})" if subs else ""))
-        return "\n".join(parts) or "—"
+            if subs:      # саму группу Discord ссылкой не делает, только полные команды
+                links = " · ".join(cmd_mention(f"{c.name} {x}", i.guild_id) for x in subs)
+                parts.append(f"**{c.name.capitalize()}** ({len(subs)})\n{links}")
+            else:
+                parts.append(cmd_mention(c.name, i.guild_id))
+        return "\n\n".join(parts) or "—"
 
     lines = [f"Версия бота: **{BOT_VERSION}**" + (f" · сервер: **{guild.name}** (`{guild.id}`)" if remote else "")]
     try:
@@ -1704,7 +1713,14 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
             lines.append(f"❌ Не удалось удалить глобальные команды: {e}")
     else:
         lines.append("Если команды теперь показываются дважды, выполните `/ann resync clear_global:True`.")
-    await follow(i, "\n\n".join(lines)[:2000], ephemeral=True)
+    pages, page = [], ""
+    for block in "\n\n".join(lines).split("\n\n"):
+        if page and len(page) + len(block) > 3800:
+            pages.append(page)
+            page = ""
+        page = f"{page}\n\n{block}" if page else block
+    for text in pages + [page]:
+        await follow(i, text, ephemeral=True)
 
 
 # ───────────────────────────── списки составов (/roster) ─────────────────────────────
@@ -2746,8 +2762,9 @@ async def cmd_c_servers(i: discord.Interaction):
         total += len(ln) + 2
     e = discord.Embed(title=f"🌐 Серверы бота: {len(lines)}", description="\n\n".join(out) or "нет серверов",
                       colour=discord.Colour.blurple())
-    e.set_footer(text="Для удалённых действий: /creator unfreeze, /creator owner_immunity (параметр server_id), "
-                      "/audit recent (параметр server_id)")
+    note = ("\n\nУдалённые действия (параметр `server_id`): `/creator unfreeze`, `/creator owner_immunity`, "
+            "`/audit recent`.")
+    e.description = e.description[:4096 - len(note) - 200] + note
     await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -3193,9 +3210,9 @@ async def notify(guild: discord.Guild, cfg: dict, f: dict, event: str) -> str:
         lines.append(f"Срок оплаты: <t:{f['due']}:f> (<t:{f['due']}:R>)")
     if text:
         lines.append(text)
-    lines.append("Профиль и оплата: команда `/fines profile` на сервере.")
+    lines.append("Профиль и оплата: `/fines profile`\nОтключить уведомления: `/fines notify`")
     e = discord.Embed(title=title, description="\n".join(lines), colour=colour, timestamp=discord.utils.utcnow())
-    e.set_footer(text=f"Сервер: {guild.name} · отключить уведомления: /fines notify")
+    e.set_footer(text=f"Сервер: {guild.name}")
     try:
         await member.send(embed=polish(e, guild.id))
         return "sent"
@@ -4303,7 +4320,7 @@ async def cmd_cl_status(i: discord.Interaction):
                            f"Данные серверов, где бота нет: {len(orphans)} ({fmt_size(sum(json_size(bot.store.data[g]) for g in orphans))})\n"
                            + ("\n".join(f"{n}: {fmt_size(path_size(p))}" for n, p in host) or "Кэшей для очистки нет")),
                     inline=False)
-    e.set_footer(text="Очистка: /cleanup now · автоочистка: /cleanup auto")
+    e.add_field(name="🧹 Действия", value="Очистить: `/cleanup now` · автоочистка: `/cleanup auto`", inline=False)
     await say(i, embed=e, ephemeral=True)
 
 
@@ -5088,7 +5105,7 @@ async def cmd_fm_profile(i: discord.Interaction, user: Optional[discord.Member] 
     got = f["gifts"].get(str(t.id), {})
     e.add_field(name="🎁 Подарки", value=(f"Получено: {sum(got.get('got', {}).values())} · подарено: {got.get('sent', 0)}\n"
                                           f"Коллекция: {cmd_mention('family gifts')}") if got else "Пока без подарков", inline=False)
-    e.set_footer(text="Семейное древо: /family familytree")
+    e.add_field(name="🌳 Семейное древо", value="`/family familytree`", inline=False)
     await say(i, embed=style_section(e, i.guild_id, "family"), allowed_mentions=NOMENTION)
 
 
@@ -6473,6 +6490,79 @@ async def cmd_idea_access(i: discord.Interaction, target: Union[discord.Member, 
               allowed_mentions=discord.AllowedMentions.none())
 
 
+# ───────────────────────────── приветствие на новом сервере ─────────────────────────────
+WELCOME_SECTIONS = [
+    ("📣 Объявления", "Сбор списков и отправка по расписанию", ("ann schedule", "ann status")),
+    ("💰 Налог", "Оплата по неделям, предоплата, долги", ("tax pay", "tax me")),
+    ("💳 Штрафы", "Выписка, оплата с фото, обжалование", ("fines profile", "fines issue")),
+    ("📚 Составы", "Списки участников с автообновлением", ("roster create", "roster list")),
+    ("💞 Семья", "Браки, друзья, подарки и древо", ("family profile", "family marry")),
+    ("💡 Предложения", "Идеи с файлами и ответ в личные сообщения", ("suggest new", "suggest my")),
+    ("🛡 Порядок", "Заморозка настроек и журнал действий", ("freeze status", "audit recent")),
+]
+WELCOME_STEPS = (("ann channels", "каналы объявлений и сбора"), ("ann schedule", "день и время"),
+                 ("help", "всё остальное, по категориям"))
+
+
+def welcome_embed(guild: discord.Guild) -> discord.Embed:
+    gid = guild.id
+    e = discord.Embed(
+        title="👋 Всем привет! Я на сервере",
+        description="Помогаю вести семью: объявления, налог, штрафы, составы и не только. "
+                    "Нажмите на команду, и она появится в строке ввода.",
+        colour=discord.Colour.from_rgb(88, 101, 242))
+    if bot.user:
+        e.set_thumbnail(url=bot.user.display_avatar.url)
+    for name, about, paths in WELCOME_SECTIONS:
+        e.add_field(name=name, value=f"{about}\n" + " · ".join(cmd_mention(p, gid) for p in paths), inline=False)
+    e.add_field(name="🚀 С чего начать (для администраторов)",
+                value="\n".join(f"**{n}.** {cmd_mention(p, gid)} — {t}" for n, (p, t) in enumerate(WELCOME_STEPS, 1)),
+                inline=False)
+    return e
+
+
+class WelcomeHelpButton(discord.ui.DynamicItem[discord.ui.Button], template=r"welcome:help"):
+    def __init__(self):
+        super().__init__(discord.ui.Button(label="Все команды", emoji="📖", style=discord.ButtonStyle.primary,
+                                           custom_id="welcome:help"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls()
+
+    async def callback(self, i: discord.Interaction):
+        embed, view = build_help(i.user, bot.store.cfg(i.guild_id), "overview", 0)
+        await say(i, embed=embed, view=view, ephemeral=True)
+
+
+def welcome_channel(guild: discord.Guild):
+    """Системный канал сервера, а если писать туда нельзя — первый доступный текстовый."""
+    for ch in [guild.system_channel] + list(guild.text_channels):
+        if ch is None:
+            continue
+        p = ch.permissions_for(guild.me)
+        if p.view_channel and p.send_messages and p.embed_links:
+            return ch
+    return None
+
+
+async def send_welcome(guild: discord.Guild):
+    ch = welcome_channel(guild)
+    if ch is None:
+        return log.info("Некуда отправить приветствие на «%s»: нет прав ни в одном канале", guild.name)
+    try:
+        await ch.send(view=boxed(welcome_embed(guild), [WelcomeHelpButton()]),
+                      allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException as ex:
+        log.warning("Не удалось отправить приветствие на «%s»: %s", guild.name, ex)
+
+
+@cg.command(name="welcome", description="Посмотреть приветствие, которое бот пишет на новом сервере")
+async def cmd_c_welcome(i: discord.Interaction):
+    await say(i, view=boxed(welcome_embed(i.guild), [WelcomeHelpButton()]), ephemeral=True,
+              allowed_mentions=discord.AllowedMentions.none())
+
+
 # ───────────────────────────── справка (/help) ─────────────────────────────
 # Названия, описания и параметры команд берутся прямо из зарегистрированных команд, поэтому справка не устаревает.
 # Здесь хранятся только категории, назначение, примеры и «кто может». При запуске бот предупреждает в логе,
@@ -6753,6 +6843,7 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/creator unfreeze server_id:(из списка)', 'creator'),
         ('creator health', 'Если бот молчит или не пингует: проверить права в каналах.',
          '/creator health', 'creator'),
+        ('creator welcome', 'Посмотреть приветствие для новых серверов.', '/creator welcome', 'creator'),
         ('creator info', 'Проверить, какая версия запущена и жив ли бот.',
          '/creator info', 'creator'),
         ('creator presence_set', 'Показать в профиле бота, чем он «занимается».',
@@ -6777,7 +6868,7 @@ HELP_PAGE = 4
 HELP_QUICKSTART = [
     "`/ann channels` — задайте каналы объявлений и сбора",
     "`/ann schedule` и `/ann timezone` — день, время и часовой пояс",
-    "`/ann access_…` — кто вносит списки, фиксирует и отправляет досрочно",
+    "`/ann access_fill_warn1`, `/ann access_lock`, `/ann access_send_announce` — кто вносит и отправляет",
     "`/ann preview` — проверьте объявление, затем `/ann status` — общая картина",
 ]
 
