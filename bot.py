@@ -12,6 +12,7 @@
 import asyncio
 import copy
 import hashlib
+import csv
 import io
 import json
 import logging
@@ -36,7 +37,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "13.3"
+BOT_VERSION = "14.1"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -185,6 +186,8 @@ DEFAULTS = {
         "roster_manage": {"users": [], "roles": []},  # кто может создавать/оформлять/удалять списки при заморозке
     },
     "state": None,           # текущий черновик сбора данных
+    "skip": None,            # дата пропускаемого объявления (/ann skip)
+    "remind": 0,             # за сколько минут до объявления напомнить о сборе (0 — выключено)
     "last_collect": "",
     "last_announce": "",
 }
@@ -379,6 +382,14 @@ def next_announce(cfg: dict) -> datetime:
             if a > now:
                 return a
     raise RuntimeError("не удалось вычислить дату")
+
+
+def upcoming(cfg: dict) -> datetime:
+    """Ближайшее объявление, которое действительно выйдет (с учётом /ann skip)."""
+    nxt = next_announce(cfg)
+    if cfg["skip"] == nxt.date().isoformat():
+        return ann_at(cfg, nxt.date() + timedelta(days=7))
+    return nxt
 
 
 def key_to_ts(key: str) -> Optional[int]:
@@ -655,6 +666,29 @@ class CommunityBot(discord.Client):
 bot = CommunityBot()
 
 
+def fill_pings(cfg: dict) -> str:
+    """Упоминания всех, кому выдан доступ вносить данные."""
+    roles, users = [], []
+    for f, _ in FIELDS:
+        acc = cfg["access"][f"fill_{f}"]
+        roles += [r for r in acc["roles"] if r not in roles]
+        users += [u for u in acc["users"] if u not in users]
+    return " ".join([f"<@&{r}>" for r in roles] + [f"<@{u}>" for u in users])
+
+
+async def send_reminder(guild: discord.Guild, cfg: dict, st: dict):
+    ch = guild.get_channel(st["channel_id"])
+    if not isinstance(ch, discord.abc.Messageable):
+        return
+    empty = [label for field, label in FIELDS if not st.get(field)]
+    link = f"https://discord.com/channels/{guild.id}/{st['channel_id']}/{st['message_id']}"
+    text = (f"⏰ Объявление <t:{st['announce_ts']}:R>, а списки ещё не зафиксированы.\n"
+            + (f"Пока пусто: {', '.join(empty)}.\n" if empty else "") + f"[Открыть сбор данных]({link})")
+    ping = fill_pings(cfg) if cfg["collect_ping"] else ""
+    await ch.send(f"{ping}\n{text}".strip()[:2000],
+                  allowed_mentions=discord.AllowedMentions(roles=True, users=True))
+
+
 async def send_collect(guild: discord.Guild, cfg: dict, ann_dt: datetime):
     ch = guild.get_channel(cfg["collect_channel"] or 0)
     if not isinstance(ch, discord.abc.Messageable):
@@ -668,12 +702,7 @@ async def send_collect(guild: discord.Guild, cfg: dict, ann_dt: datetime):
     }
     content = None
     if cfg["collect_ping"]:
-        roles, users = [], []
-        for f, _ in FIELDS:
-            acc = cfg["access"][f"fill_{f}"]
-            roles += [r for r in acc["roles"] if r not in roles]
-            users += [u for u in acc["users"] if u not in users]
-        ping = " ".join([f"<@&{r}>" for r in roles] + [f"<@{u}>" for u in users])
+        ping = fill_pings(cfg)
         if ping:
             content = f"{ping}\nНужно внести данные для объявления."
     msg = await ch.send(
@@ -702,7 +731,7 @@ async def send_announcement(guild: discord.Guild, cfg: dict, key: Optional[str],
         if old and not old.get("closed"):
             mark = old["key"]
         else:
-            nxt = next_announce(cfg)
+            nxt = upcoming(cfg)
             in_window = datetime.now(ZoneInfo(cfg["tz"])) >= nxt - timedelta(minutes=cfg["lead"])
             mark = nxt.isoformat() if in_window else None
     if mark:
@@ -730,7 +759,7 @@ async def send_announcement(guild: discord.Guild, cfg: dict, key: Optional[str],
 async def do_send_collect(guild: discord.Guild, cfg: dict, force: bool = False, actor=None) -> str:
     """Досрочный сбор. Возвращает текст ответа для пользователя."""
     try:
-        key = next_announce(cfg).isoformat()
+        key = upcoming(cfg).isoformat()
         st = cfg["state"]
         if not force and cfg["last_announce"] == key:
             return "ℹ️ Объявление на эту дату уже отправлено."
@@ -738,7 +767,7 @@ async def do_send_collect(guild: discord.Guild, cfg: dict, force: bool = False, 
             link = f"https://discord.com/channels/{guild.id}/{st['channel_id']}/{st['message_id']}"
             return (f"ℹ️ Сбор уже начат: {link}\n"
                     "Чтобы создать заново, используйте `/ann send_collect` с параметром `force: True`.")
-        msg = await send_collect(guild, cfg, next_announce(cfg))
+        msg = await send_collect(guild, cfg, upcoming(cfg))
         if actor is not None:
             await audit(guild, cfg, actor.id, "action", "Досрочно отправлен сбор информации",
                         override_for(actor, cfg, "send_collect"))
@@ -817,8 +846,11 @@ class PanelView(discord.ui.View):
 
 async def apply_schedule_change(guild: discord.Guild, cfg: dict) -> str:
     """После смены расписания/пояса переносит открытый сбор на новое время, чтобы данные не потерялись."""
-    nxt = next_announce(cfg)
     note = ""
+    if cfg["skip"]:          # при смене дня пропуск переезжает на новый день той же недели
+        day = datetime.fromisoformat(cfg["skip"]).date()
+        cfg["skip"] = (day + timedelta(days=cfg["weekday"] - day.weekday())).isoformat()
+    nxt = upcoming(cfg)
     st = cfg["state"]
     if st and not st.get("closed"):
         st["key"], st["announce_ts"] = nxt.isoformat(), int(nxt.timestamp())
@@ -851,6 +883,8 @@ async def scheduler():
                     continue
                 ann_dt = ann_at(cfg, d)
                 col = ann_dt - timedelta(minutes=cfg["lead"])
+                if cfg["skip"] == d.isoformat():
+                    continue
                 key = ann_dt.isoformat()
                 st = cfg["state"]
                 collect_exists = bool(st and st.get("key") == key)
@@ -860,6 +894,12 @@ async def scheduler():
                     bot.store.save()
                     await send_collect(guild, cfg, ann_dt)
                     await audit(guild, cfg, 0, "action", "Плановый сбор информации создан")
+                if (0 < cfg["remind"] < cfg["lead"] and st and st.get("key") == key
+                        and not (st.get("closed") or st.get("locked") or st.get("reminded"))
+                        and ann_dt - timedelta(minutes=cfg["remind"]) <= now < ann_dt):
+                    st["reminded"] = True
+                    bot.store.save()
+                    await send_reminder(guild, cfg, st)
                 if ann_dt <= now < ann_dt + timedelta(minutes=15) and cfg["last_announce"] != key:
                     cfg["last_announce"] = key
                     bot.store.save()
@@ -900,12 +940,15 @@ def build_status(cfg: dict, guild_id: int) -> discord.Embed:
                        f"записей в журнале: {len(cfg['journal'])} (`/audit recent`)"),
                 inline=False)
     try:
-        nxt = next_announce(cfg)
+        nxt = upcoming(cfg)
         col = nxt - timedelta(minutes=cfg["lead"])
         sched = (f"{DAYS[cfg['weekday']]}, {cfg['time']} ({cfg['tz']})\n"
                  f"Сбор данных — за **{cfg['lead']}** мин.\n"
                  f"Ближайший сбор: <t:{int(col.timestamp())}:F>\n"
-                 f"Ближайшее объявление: <t:{int(nxt.timestamp())}:F>")
+                 f"Ближайшее объявление: <t:{int(nxt.timestamp())}:F>\n"
+                 f"Напоминание о сборе: {'за %d мин.' % cfg['remind'] if cfg['remind'] else 'выключено'}")
+        if nxt != next_announce(cfg):
+            sched += f"\n⏭ Объявление {next_announce(cfg):%d.%m} пропускается"
     except Exception:
         sched = "—"
     e.add_field(name="🗓 Расписание", value=sched, inline=False)
@@ -1332,6 +1375,70 @@ async def cmd_preview(i: discord.Interaction):
     content, embed = build_announcement(cfg, cfg["state"] if cfg["state"] else None)
     await i.response.send_message(content, embed=embed, ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
+
+
+async def move_collect(guild: discord.Guild, cfg: dict, old_dt: datetime, new_dt: datetime) -> bool:
+    """Переносит открытый сбор на другую дату, чтобы внесённые данные не пропали."""
+    st = cfg["state"]
+    if not st or st.get("closed") or st.get("key") != old_dt.isoformat():
+        return False
+    st.update(key=new_dt.isoformat(), announce_ts=int(new_dt.timestamp()), reminded=False)
+    bot.store.save()
+    try:
+        ch = guild.get_channel(st["channel_id"])
+        if ch:
+            await ch.get_partial_message(st["message_id"]).edit(embed=build_embed(st), view=CollectView(st))
+    except discord.HTTPException:
+        log.warning("Не удалось обновить сообщение сбора (guild %s)", guild.id)
+    return True
+
+
+@ann.command(name="skip", description="Пропустить ближайшее объявление, не меняя расписание")
+@app_commands.describe(cancel="Да — отменить пропуск")
+async def cmd_skip(i: discord.Interaction, cancel: bool = False):
+    cfg = bot.store.cfg(i.guild_id)
+    nxt = next_announce(cfg)
+    active = bool(cfg["skip"]) and cfg["skip"] >= datetime.now(ZoneInfo(cfg["tz"])).date().isoformat()
+    if cancel:
+        if not active or cfg["skip"] != nxt.date().isoformat() and cfg["last_announce"] != nxt.isoformat():
+            return await i.response.send_message("ℹ️ Отменять нечего: пропуск не назначен.", ephemeral=True)
+        day = datetime.fromisoformat(cfg["skip"]).date()
+        skipped = ann_at(cfg, day)
+        cfg["skip"] = None
+        bot.store.save()
+        await i.response.defer(ephemeral=True)
+        await move_collect(i.guild, cfg, ann_at(cfg, day + timedelta(days=7)), skipped)
+        return await i.followup.send(f"✅ Пропуск отменён, объявление <t:{int(skipped.timestamp())}:F> выйдет.",
+                                     ephemeral=True)
+    target = nxt
+    if cfg["last_announce"] == nxt.isoformat():          # ближайшее уже отправлено досрочно
+        target = ann_at(cfg, nxt.date() + timedelta(days=7))
+    if active and cfg["skip"] == target.date().isoformat():
+        return await i.response.send_message("ℹ️ Это объявление уже пропускается. Отменить: `/ann skip cancel:True`.",
+                                             ephemeral=True)
+    after = ann_at(cfg, target.date() + timedelta(days=7))
+    cfg["skip"] = target.date().isoformat()
+    bot.store.save()
+    await i.response.defer(ephemeral=True)
+    moved = await move_collect(i.guild, cfg, target, after)
+    await i.followup.send(
+        f"⏭ Объявление <t:{int(target.timestamp())}:F> пропущено. Следующее: <t:{int(after.timestamp())}:F>."
+        + ("\nВнесённые данные перенесены на следующее объявление." if moved else ""), ephemeral=True)
+
+
+@ann.command(name="remind", description="Напоминание о сборе данных перед объявлением")
+@app_commands.describe(minutes="За сколько минут до объявления напомнить (0 — выключить)")
+async def cmd_remind(i: discord.Interaction, minutes: app_commands.Range[int, 0, 10080]):
+    cfg = bot.store.cfg(i.guild_id)
+    if minutes and minutes >= cfg["lead"]:
+        return await i.response.send_message(
+            f"❌ Сбор создаётся за {cfg['lead']} мин. до объявления, напоминание должно быть позже: "
+            "укажите меньшее число или увеличьте `lead` в `/ann schedule`.", ephemeral=True)
+    cfg["remind"] = minutes
+    bot.store.save()
+    await i.response.send_message(
+        f"✅ Напомню за {minutes} мин. до объявления, если списки не зафиксированы." if minutes
+        else "✅ Напоминание выключено.", ephemeral=True)
 
 
 # ───────────────────────────── досрочная отправка, панель, диагностика ─────────────────────────────
@@ -2306,7 +2413,7 @@ def presence_vars() -> dict:
         gifts += cfg["family"]["gifts_total"]
         if cfg["announce_channel"] and cfg["collect_channel"]:
             try:
-                nxt = next_announce(cfg)
+                nxt = upcoming(cfg)
             except Exception:
                 continue
             if best is None or nxt < best[0]:
@@ -2484,6 +2591,75 @@ async def cmd_c_unfreeze(i: discord.Interaction, server_id: Optional[str] = None
     bot.store.save()
     await audit(guild, cfg, i.user.id, "freeze", "Заморозка принудительно выключена создателем бота", True)
     await i.response.send_message(f"🔓 Заморозка на сервере **{guild.name}** выключена.", ephemeral=True)
+
+
+def channel_problems(guild: discord.Guild, cfg: dict) -> tuple:
+    """(сколько каналов проверено, список проблем с ними)."""
+    base = ["view_channel", "send_messages", "embed_links"]
+    wanted = [("Объявления", cfg["announce_channel"], base),
+              ("Сбор данных", cfg["collect_channel"], base + ["read_message_history"]),
+              ("Журнал", cfg["log_channel"], base),
+              ("Заявки по штрафам", cfg["fines"]["channel"], base + ["attach_files"]),
+              ("Семейные команды", cfg["family"]["channel"], base)]
+    wanted += [(f"Список «{r['name']}»", r["channel_id"], base + ["read_message_history"])
+               for r in cfg["rosters"].values() if r["message_id"]]
+    names = {"view_channel": "Просмотр канала", "send_messages": "Отправка сообщений",
+             "embed_links": "Встраивание ссылок", "read_message_history": "История сообщений",
+             "attach_files": "Прикрепление файлов"}
+    checked, out = 0, []
+    for title, cid, perms in wanted:
+        if not cid:
+            if title in ("Объявления", "Сбор данных"):
+                out.append(f"⚠️ {title}: канал не задан")
+            continue
+        checked += 1
+        ch = guild.get_channel_or_thread(cid)
+        if ch is None:
+            out.append(f"❌ {title}: канал не найден (удалён или скрыт от бота)")
+            continue
+        have = ch.permissions_for(guild.me)
+        if isinstance(ch, discord.Thread):
+            perms = ["send_messages_in_threads" if p == "send_messages" else p for p in perms]
+        missing = [names.get(p, "Отправка в ветках") for p in perms if not getattr(have, p)]
+        if missing:
+            out.append(f"❌ {title} <#{cid}>: нет прав: {', '.join(missing)}")
+        if title == "Объявления" and not have.mention_everyone:
+            muted = [rid for rid in cfg["ping_roles"]
+                     if (role := guild.get_role(rid)) is not None and not role.mentionable]
+            if muted:
+                out.append(f"⚠️ Роли не получат пинг: {' '.join(f'<@&{r}>' for r in muted)}")
+    return checked, out
+
+
+@cg.command(name="health", description="Проверить, хватает ли боту прав в настроенных каналах")
+@app_commands.describe(server_id="Сервер из списка (по умолчанию — все)")
+@app_commands.autocomplete(server_id=server_ac)
+async def cmd_c_health(i: discord.Interaction, server_id: Optional[str] = None):
+    if server_id:
+        guild = target_guild(i, server_id)
+        if guild is None:
+            return await i.response.send_message("❌ Бот не состоит на сервере с таким ID.", ephemeral=True)
+        guilds = [guild]
+    else:
+        guilds = sorted(bot.guilds, key=lambda g: g.name.lower())
+    blocks, bad = [], 0
+    for g in guilds:
+        checked, problems = channel_problems(g, bot.store.cfg(g.id))
+        bad += bool(problems)
+        body = "\n".join(problems) if problems else f"✅ всё в порядке (каналов проверено: {checked})"
+        blocks.append((bool(problems), f"**{g.name}** (`{g.id}`)\n{body}"[:1500]))
+    blocks.sort(key=lambda b: not b[0])          # проблемные серверы — первыми
+    out, total = [], 0
+    for n, (_, text) in enumerate(blocks):
+        if total + len(text) > 3800:
+            out.append(f"…и ещё серверов: {len(blocks) - n}")
+            break
+        out.append(text)
+        total += len(text) + 2
+    e = discord.Embed(title=f"🩺 Проверка прав · с замечаниями: {bad} из {len(guilds)}",
+                      description="\n\n".join(out) or "нет серверов",
+                      colour=discord.Colour.orange() if bad else discord.Colour.green())
+    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 PRES_STATUS_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in PRESENCE_STATUSES.items()]
@@ -3619,6 +3795,52 @@ async def cmd_f_stats(i: discord.Interaction, period: Optional[app_commands.Choi
                 value="\n".join(f"{n}. <@{u}> — {money(cfg, v[0])} ({v[1]} шт.)" for n, (u, v) in enumerate(top, 1))
                 or "Должников нет 🎉", inline=False)
     await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+def csv_safe(text: str) -> str:
+    """Чтобы Excel не принял пользовательский текст за формулу."""
+    return "'" + text if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
+
+
+def fines_csv(cfg: dict, items: list, names: dict) -> bytes:
+    tz = ZoneInfo(cfg["tz"])
+    date = lambda ts: datetime.fromtimestamp(ts, tz).strftime("%d.%m.%Y %H:%M") if ts else ""
+    who = lambda uid: csv_safe(names[uid]) if uid in names else f"id:{uid}"
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(["Номер", "Участник", "ID участника", "Сумма", "Статус", "Причина", "Выписал", "Выписан", "Срок оплаты"])
+    for f in sorted(items, key=lambda x: x["id"]):
+        w.writerow([f["id"], who(f["user"]), f"id:{f['user']}", f["amount"], FINE_STATUSES[f["status"]][1],
+                    csv_safe(f.get("reason", "")), who(f["issuer"]), date(f["created"]), date(f.get("due"))])
+    return buf.getvalue().encode("utf-8-sig")      # с BOM, чтобы Excel показал кириллицу
+
+
+@fn.command(name="export", description="Выгрузить штрафы в таблицу CSV (для уполномоченных)")
+@app_commands.describe(period="За какой период (по дате выписывания)", user="Только штрафы этого участника")
+@app_commands.choices(period=[app_commands.Choice(name="Всё время", value=0),
+                              app_commands.Choice(name="7 дней", value=7), app_commands.Choice(name="30 дней", value=30),
+                              app_commands.Choice(name="90 дней", value=90)])
+async def cmd_f_export(i: discord.Interaction, period: Optional[app_commands.Choice[int]] = None,
+                       user: Optional[discord.Member] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    if (err := staff_gate(i, cfg)):
+        return await i.response.send_message(err, ephemeral=True)
+    days = period.value if period else 0
+    since = int(time.time()) - days * 86400 if days else 0
+    items = [x for x in cfg["fines"]["items"].values()
+             if x["created"] >= since and (user is None or x["user"] == user.id)]
+    if not items:
+        return await i.response.send_message("ℹ️ Под эти условия не попал ни один штраф.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    names = {}
+    ids = list(dict.fromkeys(u for x in items for u in (x["user"], x["issuer"])))
+    for uid in ids[:100]:                     # не больше 100 запросов имён, дальше остаётся ID
+        m = await resolve_member(i.guild, uid)
+        if m is not None:
+            names[uid] = m.display_name
+    file = discord.File(io.BytesIO(fines_csv(cfg, items, names)), filename=f"fines_{datetime.now():%Y-%m-%d}.csv")
+    await audit(i.guild, cfg, i.user.id, "fines", f"Выгрузка штрафов в CSV ({len(items)} шт.)")
+    await i.followup.send(f"📄 Штрафов в таблице: {len(items)}.", file=file, ephemeral=True)
 
 
 @fn.command(name="notify", description="Включить или выключить личные уведомления о ваших штрафах")
@@ -4913,8 +5135,14 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
     "overview": [
         ('help', 'Когда не помните, какие команды есть и что они делают.',
          '/help category:Заморозка', 'all'),
+        ('me', 'Когда хотите разом увидеть свои штрафы, составы и семью.',
+         '/me', 'all'),
     ],
     "announce": [
+        ('ann skip', 'Праздник или перерыв: пропустить ближайшее объявление, не меняя расписание.',
+         '/ann skip', 'manager'),
+        ('ann remind', 'Если списки часто забывают заполнить вовремя.',
+         '/ann remind minutes:10', 'manager'),
         ('ann channels', 'Первый шаг настройки: без каналов бот не знает, куда писать.',
          '/ann channels announce:#объявления collect:#сбор-данных', 'manager'),
         ('ann schedule', 'Когда меняется время объявления или сбор нужно присылать раньше или позже.',
@@ -5023,6 +5251,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/fines cancel number:12 reason:Ошибка', 'fines_edit'),
         ('fines list', 'Найти штрафы по статусу или участнику, например все просроченные.',
          '/fines list status:Просроченные', 'fines_staff'),
+        ('fines export', 'Когда нужен отчёт по штрафам в виде таблицы.',
+         '/fines export period:30 дней', 'fines_staff'),
         ('fines stats', 'Оценить общую картину: сколько выписано, оплачено и кто должен.',
          '/fines stats period:30 дней', 'fines_staff'),
         ('fines notify', 'Если хотите получать (или не получать) сообщения о своих штрафах в личку.',
@@ -5093,6 +5323,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/creator servers', 'creator'),
         ('creator unfreeze', 'Аварийно снять заморозку на сервере.',
          '/creator unfreeze server_id:(из списка)', 'creator'),
+        ('creator health', 'Если бот молчит или не пингует: проверить права в каналах.',
+         '/creator health', 'creator'),
         ('creator info', 'Проверить, какая версия запущена и жив ли бот.',
          '/creator info', 'creator'),
         ('creator presence_set', 'Показать в профиле бота, чем он «занимается».',
@@ -5246,6 +5478,68 @@ async def cmd_help(i: discord.Interaction, category: app_commands.Choice[str]):
     cfg = bot.store.cfg(i.guild_id)
     embed, view = build_help(i.user, cfg, category.value, 0)
     await i.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+def build_me(cfg: dict, member: discord.Member) -> discord.Embed:
+    uid = member.id
+    e = discord.Embed(title=f"🪪 {member.display_name}", colour=discord.Colour.blurple())
+    e.set_thumbnail(url=member.display_avatar.url)
+
+    fines = user_fines(cfg, uid)
+    due = [x for x in fines if x["status"] == "active"]
+    lines = []
+    if due:
+        lines.append(f"К оплате: **{money(cfg, sum(x['amount'] for x in due))}** ({len(due)} шт.)")
+        late = sum(1 for x in due if is_overdue(x))
+        if late:
+            lines.append(f"⚠️ Просрочено: {late}")
+        dates = [x["due"] for x in due if x.get("due") and not is_overdue(x)]
+        if dates:
+            lines.append(f"⏰ Ближайший срок: <t:{int(min(dates))}:f>")
+    for status in ("pending", "payment", "appeal"):
+        n = sum(1 for x in fines if x["status"] == status)
+        if n:
+            em, name = FINE_STATUSES[status]
+            lines.append(f"{em} {name}: {n}")
+    if lines:
+        lines.append(f"Подробнее: {cmd_mention('fines profile')}")
+    e.add_field(name="💸 Штрафы", value="\n".join(lines) or "Ничего не ждёт вас 🎉", inline=False)
+
+    places = []
+    for r in cfg["rosters"].values():
+        # неопубликованный список виден только тем, у кого есть к нему доступ
+        if not (r["message_id"] or roster_can_view(member, cfg, r)):
+            continue
+        for sec in r["sections"]:
+            for ent in sec["entries"]:
+                if ent["user"] == uid:
+                    extra = " · ".join(x for x in (ent.get("role"), ent.get("rank")) if x)
+                    places.append(f"• **{r['name']}** → {sec['title']}" + (f" ({extra})" if extra else ""))
+    if len(places) > 10:
+        places = places[:10] + [f"…и ещё {len(places) - 10}"]
+    e.add_field(name="📚 Составы", value="\n".join(places)[:1024] or "Вас нет ни в одном списке", inline=False)
+
+    if fam(cfg)["enabled"]:
+        sp, friend = spouse_of(cfg, uid), bestie_of(cfg, uid)
+        parents, kids = parents_of(cfg, uid), children_of(cfg, uid)
+        rows = []
+        if sp:
+            rows.append(f"💍 В браке с <@{sp}>")
+        if friend:
+            rows.append(f"🤝 Лучший друг: <@{friend}>")
+        if parents:
+            rows.append(f"👨‍👧 Родители: {mentions(parents)}")
+        if kids:
+            rows.append(f"🧒 Дети: {mentions(kids[:10])}" + (f" и ещё {len(kids) - 10}" if len(kids) > 10 else ""))
+        e.add_field(name="💞 Семья", value="\n".join(rows) or "Пока никого", inline=False)
+    return e
+
+
+@bot.tree.command(name="me", description="Моя карточка: штрафы, составы и семья")
+@app_commands.guild_only()
+async def cmd_me(i: discord.Interaction):
+    await i.response.send_message(embed=build_me(bot.store.cfg(i.guild_id), i.user), ephemeral=True,
+                                  allowed_mentions=discord.AllowedMentions.none())
 
 
 if __name__ == "__main__":
