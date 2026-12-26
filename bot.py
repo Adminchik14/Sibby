@@ -37,7 +37,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "14.1"
+BOT_VERSION = "15.0"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -177,6 +177,12 @@ DEFAULTS = {
         "access": {"issue": {"users": [], "roles": []}, "review": {"users": [], "roles": []}},
         "items": {},              # номер штрафа -> данные
     },
+    "tax": {                 # еженедельная дань (/tax ...)
+        "enabled": False, "amount": 40000, "source": "roster", "roster": None, "role": None,
+        "role1": None, "role2": None, "rank_mode": "remove", "rank_roles": [], "channel": None,
+        "members": {}, "requests": {}, "next_id": 1, "last_cycle": "",
+        "access": {"review": {"users": [], "roles": []}, "manage": {"users": [], "roles": []}},
+    },
     "log_channel": None,     # канал журнала действий (/audit channel)
     "journal": [],           # журнал действий и привилегий (последние записи)
     "owner_immunity": True,  # владелец сервера не ограничен ничем (включает/выключает только создатель бота)
@@ -218,6 +224,8 @@ class Store:
             c["cleanup"].setdefault(tgt, {})
             for k, v in base.items():
                 c["cleanup"][tgt].setdefault(k, v)
+        for k, v in DEFAULTS["tax"].items():
+            c["tax"].setdefault(k, copy.deepcopy(v))
         for a in ("issue", "review"):
             c["fines"]["access"].setdefault(a, {"users": [], "roles": []})
         # Миграция со старой версии: общий список «редакторов» -> права на внесение/фиксацию/изменение
@@ -310,10 +318,10 @@ def override_for(member: discord.Member, cfg: dict, action: str) -> bool:
 # ───────────────────────────── журнал действий и привилегий ─────────────────────────────
 JOURNAL_MAX = 300
 KIND_EMOJI = {"cleanup": "🧹", "fines": "💸", "freeze": "❄️", "immunity": "🛡", "access": "🔐", "creator": "👑", "action": "📋",
-              "settings": "⚙️", "roster": "📚", "publish": "📣"}
+              "settings": "⚙️", "roster": "📚", "publish": "📣", "tax": "💰"}
 KIND_NAMES = {"cleanup": "Очистка хранилища", "fines": "Штрафы", "freeze": "Заморозка", "immunity": "Иммунитет и привилегии", "access": "Выдача доступа",
               "creator": "Действия создателя", "action": "Сбор и объявления", "settings": "Настройки",
-              "roster": "Списки составов", "publish": "Публикации"}
+              "roster": "Списки составов", "publish": "Публикации", "tax": "Дань"}
 
 
 def cmd_mention(path: str) -> str:
@@ -353,6 +361,15 @@ async def audit(guild: Optional[discord.Guild], cfg: dict, actor_id: int, kind: 
 
 def mentions(ids) -> str:
     return " ".join(f"<@{i}>" for i in ids)
+
+
+def clip_mentions(ids: list, limit: int = 1000) -> str:
+    out = []
+    for n, uid in enumerate(ids):
+        if len(" ".join(out)) + len(f"<@{uid}>") + 20 > limit:
+            return " ".join(out) + f" …и ещё {len(ids) - n}"
+        out.append(f"<@{uid}>")
+    return " ".join(out)
 
 
 def format_access(acc: dict) -> str:
@@ -429,7 +446,8 @@ def build_announcement(cfg: dict, st: Optional[dict]):
     ids: list[int] = []
     for field, _ in FIELDS:
         members = st.get(field, []) if st else []
-        people = mentions(members) if members else cfg["fallbacks"][field]
+        people = (clip_mentions(members, 1000 - len(cfg["rules"].get(field, ""))) if members
+                  else cfg["fallbacks"][field])
         rule = cfg["rules"].get(field, "")
         value = f"{rule}\n\n{people}" if rule else people
         e.add_field(name=ANN_NAMES[field], value=value[:1024], inline=False)
@@ -439,6 +457,9 @@ def build_announcement(cfg: dict, st: Optional[dict]):
     if cfg["fines"]["announce_hint"]:
         e.add_field(name="💳 Оплата штрафов",
                     value=f"Посмотреть свои штрафы и оплатить: {cmd_mention('fines profile')}", inline=False)
+    if cfg["tax"]["enabled"]:
+        e.add_field(name="💰 Оплата дани", value=f"Отчёт-вложение, в том числе наперёд: {cmd_mention('tax pay')}",
+                    inline=False)
     if cfg["embed_footer"]:
         e.set_footer(text=cfg["embed_footer"])
     if cfg["embed_image"]:
@@ -465,7 +486,7 @@ def build_embed(st: dict) -> discord.Embed:
         f"Выберите участников в списках ниже, затем нажмите кнопку.\n\n**Статус:** {status}"
     )
     for field, label in FIELDS:
-        e.add_field(name=label, value=mentions(st.get(field, [])) or "—", inline=False)
+        e.add_field(name=label, value=clip_mentions(st.get(field, [])) or "—", inline=False)
     return e
 
 
@@ -495,10 +516,10 @@ class FieldSelect(discord.ui.UserSelect):
             placeholder=f"{label}: выберите участников",
             min_values=0,
             max_values=25,
-            disabled=bool(st.get("locked") or st.get("closed")),
+            disabled=bool(st.get("locked") or st.get("closed") or len(st.get(field, [])) > 25),
             default_values=[
                 discord.SelectDefaultValue(id=i, type=discord.SelectDefaultValueType.user)
-                for i in st.get(field, [])
+                for i in st.get(field, [])[:25]
             ],
         )
         self.field = field
@@ -562,7 +583,9 @@ class CollectView(discord.ui.View):
 # ───────────────────────────── бот ─────────────────────────────
 class CommunityBot(discord.Client):
     def __init__(self):
-        super().__init__(intents=discord.Intents.default())
+        intents = discord.Intents.default()
+        intents.members = os.getenv("MEMBERS_INTENT", "").strip() == "1"   # нужен только для дани по роли
+        super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
         self.store = Store(DATA_FILE)
         self._guilds_synced = False
@@ -607,7 +630,8 @@ class CommunityBot(discord.Client):
         self.tree.add_command(fn)
         self.tree.add_command(cl)
         self.tree.add_command(fm)
-        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton)   # кнопки штрафов работают и после перезапуска бота
+        self.tree.add_command(tx)
+        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton)   # кнопки штрафов работают и после перезапуска бота
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
         log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
@@ -700,6 +724,9 @@ async def send_collect(guild: discord.Guild, cfg: dict, ann_dt: datetime):
         "locked": False, "locked_by": None, "closed": False,
         "message_id": None, "channel_id": ch.id,
     }
+    if cfg["tax"]["enabled"]:
+        cycle = ann_dt.date().isoformat()
+        st.update(tax_lists(guild, cfg, cycle), tax=cycle)
     content = None
     if cfg["collect_ping"]:
         ping = fill_pings(cfg)
@@ -739,9 +766,16 @@ async def send_announcement(guild: discord.Guild, cfg: dict, key: Optional[str],
         bot.store.save()
 
     # Пинги сверху (обычным текстом), под ними — embed с объявлением
+    cycle = None
+    if cfg["tax"]["enabled"]:
+        # mark пуст, если отправляют задолго до срока: тогда неделя не подводится
+        cycle = datetime.fromisoformat(mark).date().isoformat() if mark else upcoming(cfg).date().isoformat()
+        st = tax_announce_state(guild, cfg, st, cycle)
     content, embed = build_announcement(cfg, st)
     await ch.send(content, embed=embed,
                   allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+    if cycle and mark:
+        await tax_commit(guild, cfg, cycle, st)
 
     # закрываем сообщение сбора данных
     old = cfg["state"]
@@ -854,6 +888,8 @@ async def apply_schedule_change(guild: discord.Guild, cfg: dict) -> str:
     st = cfg["state"]
     if st and not st.get("closed"):
         st["key"], st["announce_ts"] = nxt.isoformat(), int(nxt.timestamp())
+        if st.get("tax"):
+            st["tax"] = nxt.date().isoformat()
         cfg["last_collect"] = st["key"]
         try:
             m = await guild.get_channel(st["channel_id"]).fetch_message(st["message_id"])
@@ -1383,6 +1419,8 @@ async def move_collect(guild: discord.Guild, cfg: dict, old_dt: datetime, new_dt
     if not st or st.get("closed") or st.get("key") != old_dt.isoformat():
         return False
     st.update(key=new_dt.isoformat(), announce_ts=int(new_dt.timestamp()), reminded=False)
+    if st.get("tax"):
+        st.update(tax_lists(guild, cfg, new_dt.date().isoformat()), tax=new_dt.date().isoformat())
     bot.store.save()
     try:
         ch = guild.get_channel(st["channel_id"])
@@ -2600,13 +2638,24 @@ def channel_problems(guild: discord.Guild, cfg: dict) -> tuple:
               ("Сбор данных", cfg["collect_channel"], base + ["read_message_history"]),
               ("Журнал", cfg["log_channel"], base),
               ("Заявки по штрафам", cfg["fines"]["channel"], base + ["attach_files"]),
-              ("Семейные команды", cfg["family"]["channel"], base)]
+              ("Семейные команды", cfg["family"]["channel"], base),
+              ("Заявки по дани", cfg["tax"]["channel"], base + ["attach_files"])]
     wanted += [(f"Список «{r['name']}»", r["channel_id"], base + ["read_message_history"])
                for r in cfg["rosters"].values() if r["message_id"]]
     names = {"view_channel": "Просмотр канала", "send_messages": "Отправка сообщений",
              "embed_links": "Встраивание ссылок", "read_message_history": "История сообщений",
              "attach_files": "Прикрепление файлов"}
     checked, out = 0, []
+    t = cfg["tax"]
+    if t["enabled"]:
+        if not guild.me.guild_permissions.manage_roles:
+            out.append("❌ Дань: нет права «Управлять ролями»")
+        for rid in [t["role1"], t["role2"]] + (t["rank_roles"] if t["rank_mode"] == "remove" else []):
+            role = guild.get_role(rid or 0)
+            if role is None or not role.is_assignable():
+                out.append(f"❌ Дань: бот не может выдавать роль {f'<@&{rid}>' if rid else '(не задана)'}")
+        if t["source"] == "roster" and t["roster"] not in cfg["rosters"]:
+            out.append("❌ Дань: список плательщиков удалён")
     for title, cid, perms in wanted:
         if not cid:
             if title in ("Объявления", "Сбор данных"):
@@ -5082,6 +5131,512 @@ async def cmd_fm_reset(i: discord.Interaction, user: discord.Member):
                                   ephemeral=True, allowed_mentions=NOMENTION)
 
 
+# ───────────────────────────── дань (/tax) ─────────────────────────────
+# На каждую дату объявления («неделю дани») участник должен быть покрыт: предоплатой, заявкой, поданной вовремя,
+# или освобождением. prepaid — оплаченные вперёд недели, debt — неоплаченные, level — 0/1/2 (предупреждение).
+TAX_ACTIONS = {"review": "Подтверждать оплату дани", "manage": "Вносить оплату вручную и освобождать от дани"}
+TAX_MAX_REQUESTS = 200          # сколько рассмотренных заявок хранить
+
+
+def tax_ok(member: discord.Member, cfg: dict, action: str, creator: bool = True) -> bool:
+    if privileged(member, cfg, creator):
+        return True
+    explicit = in_access(member, cfg["tax"]["access"][action])
+    if frozen(cfg):
+        return explicit
+    return member.guild_permissions.administrator or explicit
+
+
+def tax_deny(cfg: dict, action: str) -> str:
+    return f"🚫 У вас нет доступа к действию: **{TAX_ACTIONS[action]}**.{freeze_hint(cfg)}"
+
+
+def tax_rec(cfg: dict, uid: int) -> dict:
+    r = cfg["tax"]["members"].setdefault(str(uid), {})
+    for k, v in (("prepaid", 0), ("debt", 0), ("level", 0), ("exempt", None), ("ranks", [])):
+        r.setdefault(k, copy.copy(v))
+    return r
+
+
+def tax_exempt(cfg: dict, uid: int, cycle: str) -> bool:
+    until = cfg["tax"]["members"].get(str(uid), {}).get("exempt")
+    return bool(until) and (until == "forever" or cycle <= until)
+
+
+def tax_payers(guild: discord.Guild, cfg: dict) -> list:
+    """Кто обязан платить: список или роль из настроек, плюс все, у кого остался долг или снят ранг."""
+    t, ids = cfg["tax"], []
+    if t["source"] == "roster":
+        r = cfg["rosters"].get(t["roster"] or "")
+        ids = [e["user"] for s in r["sections"] for e in s["entries"]] if r else []
+    else:
+        role = guild.get_role(t["role"] or 0)
+        ids = [m.id for m in role.members if not m.bot] if role else []
+    ids += [int(u) for u, r in t["members"].items() if r.get("debt") or r.get("level")]
+    return list(dict.fromkeys(ids))
+
+
+def tax_pending(cfg: dict, uid: int) -> int:
+    return sum(q["weeks"] for q in cfg["tax"]["requests"].values() if q["user"] == uid and q["status"] == "pending")
+
+
+def tax_shortfall(cfg: dict, uid: int, cycle: str) -> int:
+    """Уровень предупреждения, который получит участник, если ничего не изменится (0 — всё в порядке)."""
+    if tax_exempt(cfg, uid, cycle):
+        return 0
+    r = cfg["tax"]["members"].get(str(uid), {})
+    need = r.get("debt", 0) + 1
+    return max(0, min(2, need - r.get("prepaid", 0) - tax_pending(cfg, uid)))
+
+
+def tax_lists(guild: discord.Guild, cfg: dict, cycle: str) -> dict:
+    out = {"warn1": [], "warn2": []}
+    for uid in tax_payers(guild, cfg):
+        level = tax_shortfall(cfg, uid, cycle)
+        if level:
+            out[f"warn{level}"].append(uid)
+    return out
+
+
+def tax_cycle(cfg: dict) -> str:
+    """Ближайшая ещё не подведённая неделя дани."""
+    d = upcoming(cfg).date()
+    if cfg["tax"]["last_cycle"] == d.isoformat():
+        d += timedelta(days=7)
+    return d.isoformat()
+
+
+def tax_announce_state(guild: discord.Guild, cfg: dict, st: Optional[dict], cycle: str) -> dict:
+    """Списки для объявления. Если сбор на эту неделю был заполнен ботом, уважаем правки уполномоченного,
+    но убираем тех, кто успел оплатить."""
+    raw = cfg["state"]
+    nopromo = st["nopromo"] if st else []
+    if raw and raw.get("tax") == cycle:
+        warn = {"warn1": [], "warn2": []}
+        for lv in (1, 2):
+            for u in raw[f"warn{lv}"]:
+                now = min(lv, tax_shortfall(cfg, u, cycle))      # оплатил — убрать или понизить
+                if now:
+                    warn[f"warn{now}"].append(u)
+    else:
+        warn = tax_lists(guild, cfg, cycle)
+    return {**warn, "nopromo": nopromo}
+
+
+async def tax_apply_roles(guild: discord.Guild, cfg: dict, uid: int) -> Optional[str]:
+    """Приводит роли участника в соответствие с уровнем. Возвращает текст проблемы или None."""
+    t, r = cfg["tax"], tax_rec(cfg, uid)
+    member = await resolve_member(guild, uid)
+    if member is None:
+        return f"<@{uid}>: участника нет на сервере"
+    penalty = {1: guild.get_role(t["role1"] or 0), 2: guild.get_role(t["role2"] or 0)}
+    have = {x.id for x in member.roles}
+    try:
+        if r["level"]:
+            if t["rank_mode"] == "remove":
+                ranks = [x for x in member.roles if x.id in t["rank_roles"]]
+                if ranks:
+                    # сначала запоминаем: даже при сбое ранг не потеряется
+                    r["ranks"] = list(dict.fromkeys(r["ranks"] + [x.id for x in ranks]))
+                    bot.store.save()
+                    await member.remove_roles(*ranks, reason="Дань не внесена")
+            other = penalty[3 - r["level"]]
+            if other and other.id in have:
+                await member.remove_roles(other, reason="Дань: смена предупреждения")
+            role = penalty[r["level"]]
+            if role is None:
+                return f"<@{uid}>: штрафная роль №{r['level']} не найдена"
+            if role.id not in have:
+                await member.add_roles(role, reason="Дань не внесена")
+        else:
+            old = [x for x in penalty.values() if x and x.id in have]
+            if old:
+                await member.remove_roles(*old, reason="Долг по дани погашен")
+            back = [x for x in (guild.get_role(i) for i in r["ranks"]) if x]
+            if back:
+                await member.add_roles(*back, reason="Возврат ранга: долг по дани погашен")
+            r["ranks"] = []
+            bot.store.save()
+    except discord.HTTPException:
+        return f"<@{uid}>: не хватает прав на роли (нужно «Управлять ролями», роль бота выше этих ролей)"
+    return None
+
+
+async def tax_report(guild: discord.Guild, cfg: dict, problems: list):
+    ch = guild.get_channel(cfg["tax"]["channel"] or 0)
+    if problems and ch:
+        try:
+            await ch.send(("⚠️ Дань: не удалось изменить роли. Выдайте их вручную.\n" + "\n".join(problems))[:2000],
+                          allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.warning("Не удалось сообщить о проблеме с ролями (guild %s)", guild.id)
+
+
+async def tax_commit(guild: discord.Guild, cfg: dict, cycle: str, lists: dict):
+    """Подводит неделю по опубликованным спискам. Каждая дата подводится только один раз."""
+    t = cfg["tax"]
+    if t["last_cycle"] == cycle:
+        return
+    listed = {u: lv for lv, f in ((1, "warn1"), (2, "warn2")) for u in lists[f]}
+    penalized = []
+    for uid in dict.fromkeys(tax_payers(guild, cfg) + list(listed)):
+        if tax_exempt(cfg, uid, cycle):
+            continue
+        r, pending = tax_rec(cfg, uid), tax_pending(cfg, uid)
+        level = listed.get(uid, 0)
+        if level:                      # в объявлении: долг соответствует объявленному предупреждению
+            r["prepaid"], r["debt"], r["level"] = 0, level + pending, level
+            penalized.append(uid)
+        elif r["prepaid"]:
+            r["prepaid"] -= 1
+        else:                          # заявка на проверке покроет неделю; снятый вручную — прощён
+            r["debt"] = min(r["debt"] + 1, pending) if pending else r["debt"]
+    t["last_cycle"] = cycle
+    bot.store.save()
+    problems = [p for uid in penalized if (p := await tax_apply_roles(guild, cfg, uid))]
+    bot.store.save()
+    await audit(guild, cfg, 0, "tax", f"Дань за {cycle} подведена: предупреждений {len(penalized)}")
+    await tax_report(guild, cfg, problems)
+
+
+async def tax_refresh_collect(guild: discord.Guild, cfg: dict, uid: int):
+    """Пересчитывает одного участника в открытом сборе, не трогая остальные правки."""
+    st = cfg["state"]
+    if not st or st.get("closed") or not st.get("tax") or uid not in tax_payers(guild, cfg):
+        return
+    level = tax_shortfall(cfg, uid, st["tax"])
+    new = {f: [u for u in st[f] if u != uid] for f in ("warn1", "warn2")}
+    if level:
+        new[f"warn{level}"].append(uid)
+    if all(set(new[f]) == set(st[f]) for f in new):
+        return
+    st.update(new)
+    bot.store.save()
+    try:
+        ch = guild.get_channel(st["channel_id"])
+        if ch:
+            await ch.get_partial_message(st["message_id"]).edit(embed=build_embed(st), view=CollectView(st))
+    except discord.HTTPException:
+        log.warning("Не удалось обновить сообщение сбора (guild %s)", guild.id)
+
+
+def tax_apply_payment(cfg: dict, uid: int, weeks: int):
+    """Зачисляет недели: сначала долг, остаток — вперёд. Отрицательное число — корректировка."""
+    r = tax_rec(cfg, uid)
+    if weeks >= 0:
+        paid = min(weeks, r["debt"])
+        r["debt"] -= paid
+        r["prepaid"] += weeks - paid
+    else:
+        taken = min(-weeks, r["prepaid"])
+        r["prepaid"] -= taken
+        r["debt"] = min(2, r["debt"] - weeks - taken)
+    if r["debt"] == 0:
+        r["level"] = 0
+    elif r["level"]:
+        r["level"] = min(r["debt"], 2)
+
+
+def tax_status(cfg: dict, uid: int) -> str:
+    t, r = cfg["tax"], cfg["tax"]["members"].get(str(uid), {})
+    cycle = tax_cycle(cfg)
+    day = datetime.fromisoformat(cycle).date()
+    lines = []
+    if r.get("debt"):
+        lines.append(f"🔴 Долг: **{money(cfg, r['debt'] * t['amount'])}**"
+                     + (f" · предупреждение №{r['level']}" if r.get("level") else ""))
+    elif r.get("prepaid"):
+        last = day + timedelta(days=7 * (r["prepaid"] - 1))
+        lines.append(f"🟢 Оплачено до **{last:%d.%m.%Y}** включительно (недель вперёд: {r['prepaid']})")
+    else:
+        lines.append(f"🟡 К оплате за {day:%d.%m}: **{money(cfg, t['amount'])}**")
+    if tax_exempt(cfg, uid, cycle):
+        lines.append("🏖 Освобождение: " + ("постоянно" if r["exempt"] == "forever"
+                                          else f"до {datetime.fromisoformat(r['exempt']):%d.%m.%Y}"))
+    if tax_pending(cfg, uid):
+        lines.append(f"🧾 На проверке недель: {tax_pending(cfg, uid)}")
+    return "\n".join(lines)
+
+
+def tax_missing(cfg: dict) -> list:
+    t = cfg["tax"]
+    need = [("channel", t["channel"]), ("roster" if t["source"] == "roster" else "role",
+            t["roster"] if t["source"] == "roster" else t["role"]), ("role1", t["role1"]), ("role2", t["role2"])]
+    return [n for n, v in need if not v]
+
+
+tx = app_commands.Group(name="tax", description="Еженедельная дань: оплата, предоплата, долги", guild_only=True)
+
+
+class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<act>ok|no):(?P<rid>\d+)"):
+    def __init__(self, act: str, rid: int):
+        super().__init__(discord.ui.Button(
+            label="Подтвердить" if act == "ok" else "Отклонить", emoji="✅" if act == "ok" else "✖️",
+            style=discord.ButtonStyle.success if act == "ok" else discord.ButtonStyle.danger,
+            custom_id=f"tax:{act}:{rid}"))
+        self.act, self.rid = act, rid
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(match["act"], int(match["rid"]))
+
+    async def callback(self, i: discord.Interaction):
+        cfg = bot.store.cfg(i.guild_id)
+        q = cfg["tax"]["requests"].get(str(self.rid))
+        deny = None
+        if not tax_ok(i.user, cfg, "review"):
+            deny = tax_deny(cfg, "review")
+        elif not q or q["status"] != "pending":
+            deny = "ℹ️ Эта заявка уже рассмотрена."
+        elif q["user"] == i.user.id and cfg["fines"]["self_review"] and not privileged(i.user, cfg):
+            deny = "🚫 Свою оплату подтверждать нельзя."
+        if deny:
+            return await i.response.send_message(deny, ephemeral=True)
+        ok, uid = self.act == "ok", q["user"]
+        q.update(status="ok" if ok else "no", by=i.user.id)
+        r = tax_rec(cfg, uid)
+        if ok:
+            tax_apply_payment(cfg, uid, q["weeks"])
+        elif r["debt"] > tax_pending(cfg, uid):      # неделя уже прошла, а оплата не подтвердилась
+            r["level"] = min(2, r["debt"] - tax_pending(cfg, uid))
+        bot.store.save()
+        await i.response.defer()
+        embed = i.message.embeds[0]
+        embed.colour = discord.Colour.green() if ok else discord.Colour.red()
+        embed.add_field(name="Решение", value=f"{'✅ Подтверждено' if ok else '✖️ Отклонено'}: <@{i.user.id}>")
+        await i.message.edit(embed=embed, view=None)
+        problem = await tax_apply_roles(i.guild, cfg, uid)
+        bot.store.save()
+        await tax_refresh_collect(i.guild, cfg, uid)
+        await audit(i.guild, cfg, i.user.id, "tax",
+                    f"Оплата дани <@{uid}> ({q['weeks']} нед.) {'подтверждена' if ok else 'отклонена'}")
+        await tax_report(i.guild, cfg, [problem] if problem else [])
+        member = await resolve_member(i.guild, uid)
+        if member and cfg["fines"]["notify_dm"] and uid not in cfg["fines"]["dm_off"]:
+            try:
+                await member.send(f"{'✅ Оплата дани подтверждена' if ok else '✖️ Оплата дани отклонена'} "
+                                  f"на сервере «{i.guild.name}».\n{tax_status(cfg, uid)}")
+            except discord.HTTPException:
+                pass
+
+
+@tx.command(name="pay", description="Отчёт-вложение: оплата дани за одну или несколько недель")
+@app_commands.describe(weeks="За сколько недель внесены деньги", proof="Скриншот перевода", comment="Комментарий")
+async def cmd_tax_pay(i: discord.Interaction, weeks: app_commands.Range[int, 1, 520], proof: discord.Attachment,
+                      comment: Optional[app_commands.Range[str, 1, 300]] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    t = cfg["tax"]
+    ch = i.guild.get_channel(t["channel"] or 0)
+    if not t["enabled"] or ch is None:
+        return await i.response.send_message("ℹ️ Учёт дани не включён или не задан канал заявок.", ephemeral=True)
+    if not (proof.content_type or "").startswith("image/"):
+        return await i.response.send_message("❌ Приложите скриншот (картинку).", ephemeral=True)
+    owed = tax_rec(cfg, i.user.id)["debt"] - tax_pending(cfg, i.user.id)
+    if weeks < owed:
+        return await i.response.send_message(
+            f"❌ Долг нужно погасить целиком: минимум {owed} нед. ({money(cfg, owed * t['amount'])}).", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    rid = t["next_id"]
+    t["next_id"] += 1
+    e = discord.Embed(title=f"💰 Оплата дани №{rid}", colour=discord.Colour.gold(),
+                      description=f"<@{i.user.id}>\n**{weeks} нед. · {money(cfg, weeks * t['amount'])}**"
+                                  + (f"\n{comment}" if comment else ""))
+    view = discord.ui.View(timeout=None)
+    view.add_item(TaxButton("ok", rid))
+    view.add_item(TaxButton("no", rid))
+    try:
+        file = await proof.to_file()
+        e.set_image(url=f"attachment://{file.filename}")
+        acc = t["access"]["review"]
+        ping = " ".join([f"<@&{r}>" for r in acc["roles"]] + [f"<@{u}>" for u in acc["users"]])
+        await ch.send(ping or None, embed=e, file=file, view=view,
+                      allowed_mentions=discord.AllowedMentions(roles=True, users=True))
+    except discord.HTTPException as ex:
+        return await i.followup.send(f"❌ Не удалось отправить заявку: {ex}", ephemeral=True)
+    t["requests"][str(rid)] = {"user": i.user.id, "weeks": weeks, "status": "pending", "ts": int(time.time())}
+    done = [k for k, q in t["requests"].items() if q["status"] != "pending"]
+    for k in done[:-TAX_MAX_REQUESTS]:
+        del t["requests"][k]
+    bot.store.save()
+    await tax_refresh_collect(i.guild, cfg, i.user.id)
+    await i.followup.send(f"✅ Заявка №{rid} отправлена на проверку: {weeks} нед.", ephemeral=True)
+
+
+@tx.command(name="me", description="Моя дань: до какой даты оплачено и есть ли долг")
+async def cmd_tax_me(i: discord.Interaction):
+    cfg = bot.store.cfg(i.guild_id)
+    if not cfg["tax"]["enabled"]:
+        return await i.response.send_message("ℹ️ Учёт дани не включён.", ephemeral=True)
+    await i.response.send_message(tax_status(cfg, i.user.id), ephemeral=True)
+
+
+@tx.command(name="list", description="Кто оплатил, кто должен и кто оплатил наперёд")
+async def cmd_tax_list(i: discord.Interaction):
+    cfg = bot.store.cfg(i.guild_id)
+    if not (tax_ok(i.user, cfg, "review") or tax_ok(i.user, cfg, "manage")):
+        return await i.response.send_message(tax_deny(cfg, "review"), ephemeral=True)
+    cycle = tax_cycle(cfg)
+    groups = {"🔴 Не оплатили": [], "🧾 На проверке": [], "🟢 Оплачено": [], "🏖 Освобождены": []}
+    for uid in tax_payers(i.guild, cfg):
+        r = cfg["tax"]["members"].get(str(uid), {})
+        if tax_exempt(cfg, uid, cycle):
+            groups["🏖 Освобождены"].append(f"<@{uid}>")
+        elif tax_shortfall(cfg, uid, cycle):
+            groups["🔴 Не оплатили"].append(f"<@{uid}> (№{tax_shortfall(cfg, uid, cycle)})")
+        elif tax_pending(cfg, uid):
+            groups["🧾 На проверке"].append(f"<@{uid}>")
+        else:
+            groups["🟢 Оплачено"].append(f"<@{uid}> (+{r.get('prepaid', 0)})")
+    e = discord.Embed(title=f"💰 Дань за {datetime.fromisoformat(cycle):%d.%m.%Y}", colour=discord.Colour.gold())
+    for name, rows in groups.items():
+        text, n = "", 0
+        for row in rows:
+            if len(text) + len(row) > 950:
+                break
+            text, n = text + row + "\n", n + 1
+        if n < len(rows):
+            text += f"…и ещё {len(rows) - n}"
+        e.add_field(name=f"{name}: {len(rows)}", value=text or "—", inline=False)
+    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tx.command(name="add", description="Зачесть недели вручную (или снять ошибочные)")
+@app_commands.describe(user="Кому", weeks="Сколько недель; отрицательное число — снять")
+async def cmd_tax_add(i: discord.Interaction, user: discord.Member, weeks: app_commands.Range[int, -520, 520]):
+    cfg = bot.store.cfg(i.guild_id)
+    if not tax_ok(i.user, cfg, "manage"):
+        return await i.response.send_message(tax_deny(cfg, "manage"), ephemeral=True)
+    if user.id == i.user.id and cfg["fines"]["self_review"] and not privileged(i.user, cfg):
+        return await i.response.send_message("🚫 Менять свою дань вручную нельзя.", ephemeral=True)
+    if weeks == 0 or user.bot:
+        return await i.response.send_message("❌ Укажите участника (не бота) и число недель, кроме нуля.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    tax_apply_payment(cfg, user.id, weeks)
+    bot.store.save()
+    problem = await tax_apply_roles(i.guild, cfg, user.id)
+    bot.store.save()
+    await tax_refresh_collect(i.guild, cfg, user.id)
+    await audit(i.guild, cfg, i.user.id, "tax", f"Дань <@{user.id}>: вручную {weeks:+d} нед.")
+    await i.followup.send(f"✅ {user.mention}\n{tax_status(cfg, user.id)}" + (f"\n⚠️ {problem}" if problem else ""),
+                          ephemeral=True)
+
+
+@tx.command(name="exempt", description="Освободить участника от дани на срок или постоянно")
+@app_commands.describe(user="Кого", weeks="На сколько недель (0 — отменить освобождение)", forever="Навсегда")
+async def cmd_tax_exempt(i: discord.Interaction, user: discord.Member,
+                         weeks: app_commands.Range[int, 0, 520] = 0, forever: bool = False):
+    cfg = bot.store.cfg(i.guild_id)
+    if not tax_ok(i.user, cfg, "manage"):
+        return await i.response.send_message(tax_deny(cfg, "manage"), ephemeral=True)
+    if user.id == i.user.id and cfg["fines"]["self_review"] and not privileged(i.user, cfg):
+        return await i.response.send_message("🚫 Освободить самого себя нельзя.", ephemeral=True)
+    r = tax_rec(cfg, user.id)
+    last = datetime.fromisoformat(tax_cycle(cfg)).date() + timedelta(days=7 * (weeks - 1))
+    r["exempt"] = "forever" if forever else (last.isoformat() if weeks else None)
+    bot.store.save()
+    text = "постоянно" if forever else (f"до {last:%d.%m.%Y}" if weeks else "отменено")
+    await i.response.defer(ephemeral=True)
+    await tax_refresh_collect(i.guild, cfg, user.id)
+    await audit(i.guild, cfg, i.user.id, "tax", f"Освобождение от дани <@{user.id}>: {text}")
+    await i.followup.send(f"✅ {user.mention}: освобождение {text}.", ephemeral=True)
+
+
+@tx.command(name="settings", description="Настройки дани (без параметров — показать)")
+@app_commands.describe(enabled="Включить учёт дани", amount="Сумма за неделю", source="Откуда брать плательщиков",
+                       roster="Список составов (если источник — список)", role="Роль плательщиков (если источник — роль)",
+                       role1="Штрафная роль №1", role2="Штрафная роль №2", rank_mode="Что делать с рангом",
+                       channel="Канал заявок на оплату")
+@app_commands.choices(source=[app_commands.Choice(name="Список /roster", value="roster"),
+                              app_commands.Choice(name="Роль Discord", value="role")],
+                      rank_mode=[app_commands.Choice(name="Снимать ранг и возвращать после оплаты", value="remove"),
+                                 app_commands.Choice(name="Оставлять ранг", value="keep")])
+@app_commands.autocomplete(roster=roster_ac)
+async def cmd_tax_settings(i: discord.Interaction, enabled: Optional[bool] = None,
+                           amount: Optional[app_commands.Range[int, 1, 1_000_000_000]] = None,
+                           source: Optional[app_commands.Choice[str]] = None, roster: Optional[str] = None,
+                           role: Optional[discord.Role] = None, role1: Optional[discord.Role] = None,
+                           role2: Optional[discord.Role] = None, rank_mode: Optional[app_commands.Choice[str]] = None,
+                           channel: Optional[discord.TextChannel] = None):
+    cfg = bot.store.cfg(i.guild_id)
+    ok, why = ann_decision(i.user, cfg, "tax_settings")
+    if not ok:
+        return await i.response.send_message(why, ephemeral=True)
+    t = cfg["tax"]
+    new = {"amount": amount, "source": source and source.value, "roster": roster, "role": role and role.id,
+           "role1": role1 and role1.id, "role2": role2 and role2.id, "rank_mode": rank_mode and rank_mode.value,
+           "channel": channel and channel.id}
+    errors = []
+    if roster is not None and roster not in cfg["rosters"]:
+        errors.append("такого списка нет, выберите из подсказок")
+    if (source and source.value == "role" or role) and not bot.intents.members:
+        errors.append("для роли нужен Server Members Intent: включите его в Developer Portal и задайте "
+                      "`MEMBERS_INTENT=1` на хостинге, либо используйте список")
+    r1, r2 = new["role1"] or t["role1"], new["role2"] or t["role2"]
+    if r1 and r1 == r2:
+        errors.append("штрафные роли №1 и №2 должны быть разными")
+    for x in (role1, role2):
+        if x and (not x.is_assignable() or x.id in t["rank_roles"]):
+            errors.append(f"роль {x.name} бот не сможет выдавать или она отмечена как ранговая")
+    if not errors:
+        t.update({k: v for k, v in new.items() if v is not None})
+        if enabled and tax_missing(cfg):
+            errors.append("чтобы включить, задайте: " + ", ".join(tax_missing(cfg)))
+        elif enabled is not None:
+            t["enabled"] = enabled
+        bot.store.save()
+    if errors:
+        return await i.response.send_message("❌ " + "; ".join(errors) + ".", ephemeral=True)
+    changed = enabled is not None or any(v is not None for v in new.values())
+    name = cfg["rosters"].get(t["roster"] or "", {}).get("name", "не задан")
+    who = f"список «{name}»" if t["source"] == "roster" else (f"роль <@&{t['role']}>" if t["role"] else "роль не задана")
+    ref = lambda v, kind: f"<{kind}{v}>" if v else "не задано"
+    e = discord.Embed(title="💰 Настройки дани", colour=discord.Colour.gold(), description=(
+        f"**Учёт:** {'включён' if t['enabled'] else 'выключен'}\n**Сумма за неделю:** {money(cfg, t['amount'])}\n"
+        f"**Плательщики:** {who}\n**Штрафные роли:** {ref(t['role1'], '@&')} · {ref(t['role2'], '@&')}\n"
+        f"**Ранг:** {'снимается и возвращается' if t['rank_mode'] == 'remove' else 'остаётся'}\n"
+        f"**Ранговые роли:** {' '.join(f'<@&{x}>' for x in t['rank_roles']) or 'не заданы'}\n"
+        f"**Канал заявок:** {ref(t['channel'], '#')}"))
+    if changed:
+        await audit(i.guild, cfg, i.user.id, "tax", "Изменены настройки дани")
+    await i.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tx.command(name="ranks", description="Отметить роль как ранговую (снимается при долге)")
+@app_commands.describe(role="Роль ранга", enabled="Да — ранговая, нет — убрать из списка")
+async def cmd_tax_ranks(i: discord.Interaction, role: discord.Role, enabled: bool = True):
+    cfg = bot.store.cfg(i.guild_id)
+    ok, why = ann_decision(i.user, cfg, "tax_ranks")
+    if not ok:
+        return await i.response.send_message(why, ephemeral=True)
+    t = cfg["tax"]
+    if enabled and (not role.is_assignable() or role.id in (t["role1"], t["role2"])):
+        return await i.response.send_message("❌ Эту роль бот не сможет снимать, или она штрафная.", ephemeral=True)
+    t["rank_roles"] = [x for x in t["rank_roles"] if x != role.id] + ([role.id] if enabled else [])
+    bot.store.save()
+    await audit(i.guild, cfg, i.user.id, "tax", f"Ранговая роль <@&{role.id}> {'добавлена' if enabled else 'убрана'}")
+    await i.response.send_message(f"✅ Роль {role.mention} {'добавлена в ранговые' if enabled else 'убрана из ранговых'}.",
+                                  ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tx.command(name="access", description="Кто проверяет оплату и кто вносит вручную")
+@app_commands.describe(action="Действие", target="Участник или роль", enabled="Да — выдать, нет — забрать")
+@app_commands.choices(action=[app_commands.Choice(name=n, value=k) for k, n in TAX_ACTIONS.items()])
+async def cmd_tax_access(i: discord.Interaction, action: app_commands.Choice[str],
+                         target: Union[discord.Member, discord.Role], enabled: bool = True):
+    cfg = bot.store.cfg(i.guild_id)
+    ok, why = ann_decision(i.user, cfg, "tax_access")
+    if not ok:
+        return await i.response.send_message(why, ephemeral=True)
+    acc = cfg["tax"]["access"][action.value]
+    key = "roles" if isinstance(target, discord.Role) else "users"
+    acc[key] = [x for x in acc[key] if x != target.id] + ([target.id] if enabled else [])
+    bot.store.save()
+    await audit(i.guild, cfg, i.user.id, "access",
+                f"Дань, «{action.name}»: {'выдан' if enabled else 'забран'} доступ {target.mention}")
+    await i.response.send_message(f"✅ «{action.name}»: {format_access(acc)}", ephemeral=True,
+                                  allowed_mentions=discord.AllowedMentions.none())
+
+
 # ───────────────────────────── справка (/help) ─────────────────────────────
 # Названия, описания и параметры команд берутся прямо из зарегистрированных команд, поэтому справка не устаревает.
 # Здесь хранятся только категории, назначение, примеры и «кто может». При запуске бот предупреждает в логе,
@@ -5094,6 +5649,7 @@ HELP_CATEGORIES = {   # ключ: (значок, название, коротк�
     "roster": ("📚", "Списки составов", "Именованные списки с секциями, публикация в канал", discord.Colour.from_rgb(240, 200, 70)),
     "freeze": ("❄️", "Заморозка", "Запрет изменений для всех, кроме исключений", discord.Colour.from_rgb(120, 200, 245)),
     "fines": ("💸", "Штрафы", "Выписывание, оплата, обжалование, очередь, статистика", discord.Colour.from_rgb(230, 80, 80)),
+    "tax": ("💰", "Дань", "Оплата и предоплата, долги, штрафные роли", discord.Colour.from_rgb(220, 170, 40)),
     "audit": ("📒", "Журнал", "Кто, когда и что менял", discord.Colour.from_rgb(150, 150, 165)),
     "cleanup": ("🧹", "Очистка хранилища", "Журнал, штрафы, кэши, автоочистка", discord.Colour.from_rgb(120, 200, 150)),
     "family": ("👪", "Семейные отношения", "Брак, кольца, подарки, усыновление, совместимость", discord.Colour.from_rgb(235, 140, 200)),
@@ -5103,6 +5659,8 @@ HELP_CATEGORIES = {   # ключ: (значок, название, коротк�
 _ANN = lambda u, c, name="settings": ann_decision(u, c, name)[0]
 HELP_WHO = {   # ключ: (кому доступно словами, проверка «доступно ли вам сейчас» или None, если зависит от условий)
     "all": ("всем участникам", lambda u, c: True),
+    "tax_staff": ("проверяющим оплату и вносящим вручную (`/tax access`)", lambda u, c: tax_ok(u, c, "review") or tax_ok(u, c, "manage")),
+    "tax_manage": ("тем, кто вносит вручную (`/tax access`)", lambda u, c: tax_ok(u, c, "manage")),
     "manager": ("управляющим (право «Управление сервером»), владельцу и создателю; при заморозке — «контролёрам»", lambda u, c: _ANN(u, c)),
     "manager_read": ("управляющим, владельцу и создателю (работает и при заморозке)", lambda u, c: _ANN(u, c, "status")),
     "send_collect": ("тем, кому выдан доступ «Досрочная отправка сбора» (и администраторам)", lambda u, c: has_access(u, c, "send_collect")),
@@ -5132,6 +5690,20 @@ HELP_WHO = {   # ключ: (кому доступно словами, прове
 }
 
 HELP_COMMANDS = {   # категория -> [(команда, когда пригодится, пример, кто)]
+    "tax": [
+        ('tax pay', 'Когда внесли деньги на счёт организации, за одну или несколько недель.',
+         '/tax pay weeks:3 proof:(скриншот)', 'all'),
+        ('tax me', 'Проверить, до какой даты оплачено и есть ли долг.', '/tax me', 'all'),
+        ('tax list', 'Перед днём дани: кто ещё не заплатил.', '/tax list', 'tax_staff'),
+        ('tax add', 'Деньги передали без заявки, или нужно исправить ошибку.',
+         '/tax add user:@участник weeks:2', 'tax_manage'),
+        ('tax exempt', 'Участник в отпуске или не должен платить.',
+         '/tax exempt user:@участник weeks:2', 'tax_manage'),
+        ('tax settings', 'Первая настройка: плательщики, роли, ранг, канал.',
+         '/tax settings source:Список channel:#дань', 'manager'),
+        ('tax ranks', 'Указать, какие роли считаются рангами.', '/tax ranks role:@ранг', 'manager'),
+        ('tax access', 'Назначить, кто проверяет оплату.', '/tax access action:Подтверждать target:@роль', 'manager'),
+    ],
     "overview": [
         ('help', 'Когда не помните, какие команды есть и что они делают.',
          '/help category:Заморозка', 'all'),
@@ -5484,6 +6056,9 @@ def build_me(cfg: dict, member: discord.Member) -> discord.Embed:
     uid = member.id
     e = discord.Embed(title=f"🪪 {member.display_name}", colour=discord.Colour.blurple())
     e.set_thumbnail(url=member.display_avatar.url)
+
+    if cfg["tax"]["enabled"]:
+        e.add_field(name="💰 Дань", value=tax_status(cfg, uid), inline=False)
 
     fines = user_fines(cfg, uid)
     due = [x for x in fines if x["status"] == "active"]
