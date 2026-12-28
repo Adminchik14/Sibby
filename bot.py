@@ -41,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "20.0"
+BOT_VERSION = "20.1"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -4165,7 +4165,100 @@ def fines_csv(cfg: dict, items: list, names: dict) -> bytes:
     return buf.getvalue().encode("utf-8-sig")      # с BOM, чтобы Excel показал кириллицу
 
 
-@fn.command(name="export", description="Выгрузить штрафы в таблицу CSV (для уполномоченных)")
+# ── таблица Excel
+XLSX_STATUS_FILL = {"pending": "FFF2CC", "active": "FCE4D6", "payment": "DDEBF7", "paid": "E2EFDA",
+                    "rejected": "EDEDED", "appeal": "EADCF8", "cancelled": "EDEDED"}
+
+
+def fines_xlsx(cfg: dict, items: list, names: dict, server: str, period: str) -> bytes:
+    """Оформленная таблица: лист со штрафами и лист с итогами. Нужен openpyxl."""
+    from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    tz = ZoneInfo(cfg["tz"])
+    when = lambda ts: datetime.fromtimestamp(ts, tz).replace(tzinfo=None) if ts else None
+    who = lambda uid: names.get(uid, f"id:{uid}")
+    fill = lambda c: PatternFill("solid", fgColor=c)
+    thin = Side(style="thin", color="BFBFBF")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    money_fmt = '#,##0 "' + cfg["fines"]["currency"].replace('"', "") + '"'
+
+    def put(ws, row, col, value, bold=False, colour=None, fmt=None, align="left", white=False):
+        if isinstance(value, str):
+            value = ILLEGAL_CHARACTERS_RE.sub("", value)
+        c = ws.cell(row, col, value)
+        if isinstance(value, str) and not value.startswith("=SUBTOTAL("):
+            c.data_type = "s"            # текст пользователя никогда не считается формулой
+        c.font = Font(name="Calibri", size=11, bold=bold, color="FFFFFF" if white else "000000")
+        c.alignment = Alignment(horizontal=align, vertical="center", wrap_text=True)
+        c.border = border
+        if colour:
+            c.fill = fill(colour)
+        if fmt:
+            c.number_format = fmt
+        return c
+
+    def title(ws, text, width):
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=width)
+        c = ws.cell(1, 1, ILLEGAL_CHARACTERS_RE.sub("", text))
+        c.data_type = "s"
+        c.font = Font(name="Calibri", size=15, bold=True, color="FFFFFF")
+        c.fill = fill("1F2A44")
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 30
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Штрафы"
+    heads = [("№", 7), ("Участник", 24), ("Сумма", 16), ("Статус", 20), ("Причина", 46), ("Выписал", 22),
+             ("Выписан", 17), ("Срок оплаты", 17), ("ID участника", 22)]
+    title(ws, f"Штрафы · {server} · {period}", len(heads))
+    for col, (name, width) in enumerate(heads, 1):
+        put(ws, 2, col, name, bold=True, colour="C0392B", align="center", white=True)
+        ws.column_dimensions[ws.cell(2, col).column_letter].width = width
+    ws.row_dimensions[2].height = 22
+    rows = sorted(items, key=lambda x: x["id"])
+    for row, f in enumerate(rows, 3):
+        zebra = "F7F7F7" if row % 2 else None
+        values = [f["id"], who(f["user"]), f["amount"], FINE_STATUSES[f["status"]][1], f.get("reason", ""),
+                  who(f["issuer"]), when(f["created"]), when(f.get("due")), str(f["user"])]
+        for col, value in enumerate(values, 1):
+            put(ws, row, col, value, colour=XLSX_STATUS_FILL.get(f["status"]) if col == 4 else zebra,
+                fmt={3: money_fmt, 7: "dd.mm.yyyy hh:mm", 8: "dd.mm.yyyy hh:mm"}.get(col),
+                align="center" if col in (1, 4, 7, 8) else "right" if col == 3 else "left")
+    last = len(rows) + 2
+    put(ws, last + 1, 2, "Итого (с учётом фильтра)", bold=True, colour="D9D9D9")
+    put(ws, last + 1, 3, f"=SUBTOTAL(9,C3:C{last})", bold=True, colour="D9D9D9", fmt=money_fmt)
+    ws.freeze_panes = "C3"
+    ws.auto_filter.ref = f"A2:I{last}"
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_title_rows = "1:2"
+
+    total = wb.create_sheet("Итоги")
+    title(total, f"Итоги · {period}", 3)
+    for col, (name, width) in enumerate((("Статус", 28), ("Штрафов", 12), ("Сумма", 20)), 1):
+        put(total, 2, col, name, bold=True, colour="C0392B", align="center", white=True)
+        total.column_dimensions[total.cell(2, col).column_letter].width = width
+    row = 3
+    for key, (_, label) in FINE_STATUSES.items():
+        found = [f for f in rows if f["status"] == key]
+        put(total, row, 1, label, colour=XLSX_STATUS_FILL.get(key))
+        put(total, row, 2, len(found), align="center")
+        put(total, row, 3, sum(f["amount"] for f in found), fmt=money_fmt)
+        row += 1
+    put(total, row, 1, "Всего", bold=True, colour="D9D9D9")
+    put(total, row, 2, len(rows), bold=True, colour="D9D9D9", align="center")
+    put(total, row, 3, sum(f["amount"] for f in rows), bold=True, colour="D9D9D9", fmt=money_fmt)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@fn.command(name="export", description="Выгрузить штрафы в таблицу Excel (для уполномоченных)")
 @app_commands.describe(period="За какой период (по дате выписывания)", user="Только штрафы этого участника")
 @app_commands.choices(period=[app_commands.Choice(name="Всё время", value=0),
                               app_commands.Choice(name="7 дней", value=7), app_commands.Choice(name="30 дней", value=30),
@@ -4188,9 +4281,16 @@ async def cmd_f_export(i: discord.Interaction, period: Optional[app_commands.Cho
         m = await resolve_member(i.guild, uid)
         if m is not None:
             names[uid] = m.display_name
-    file = discord.File(io.BytesIO(fines_csv(cfg, items, names)), filename=f"fines_{datetime.now():%Y-%m-%d}.csv")
-    await audit(i.guild, cfg, i.user.id, "fines", f"Выгрузка штрафов в CSV ({len(items)} шт.)")
-    await follow(i, f"📄 Штрафов в таблице: {len(items)}.", file=file, ephemeral=True)
+    label = f"за {days} дней" if days else "за всё время"
+    note = ""
+    try:
+        data, ext = fines_xlsx(cfg, items, names, i.guild.name, label), "xlsx"
+    except ImportError:                  # хостинг не установил openpyxl
+        data, ext = fines_csv(cfg, items, names), "csv"
+        note = "\n⚠️ Без оформления: на хостинге не установлен `openpyxl` (добавьте его в `requirements.txt`)."
+    file = discord.File(io.BytesIO(data), filename=f"fines_{datetime.now():%Y-%m-%d}.{ext}")
+    await audit(i.guild, cfg, i.user.id, "fines", f"Выгрузка штрафов в таблицу ({len(items)} шт.)")
+    await follow(i, f"📄 Штрафов в таблице: {len(items)}.{note}", file=file, ephemeral=True)
 
 
 @fn.command(name="notify", description="Включить или выключить личные уведомления о ваших штрафах")
@@ -7101,7 +7201,7 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/fines cancel number:12 reason:Ошибка', 'fines_edit'),
         ('fines list', 'Найти штрафы по статусу или участнику, например все просроченные.',
          '/fines list status:Просроченные', 'fines_staff'),
-        ('fines export', 'Когда нужен отчёт по штрафам в виде таблицы.',
+        ('fines export', 'Когда нужен отчёт по штрафам в виде таблицы Excel.',
          '/fines export period:30 дней', 'fines_staff'),
         ('fines stats', 'Оценить общую картину: сколько выписано, оплачено и кто должен.',
          '/fines stats period:30 дней', 'fines_staff'),
