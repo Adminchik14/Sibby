@@ -10,6 +10,7 @@
 Все данные хранятся в data.json, настройки меняются слэш-командами (см. /help и README).
 """
 import asyncio
+import base64
 import copy
 import hashlib
 import csv
@@ -22,8 +23,11 @@ import platform
 import re
 import shutil
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional, Union
 from zoneinfo import ZoneInfo, available_timezones
 
@@ -37,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "19.1"
+BOT_VERSION = "20.0"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -186,7 +190,7 @@ DEFAULTS = {
         "enabled": False, "amount": 40000, "source": "roster", "roster": None, "role": None,
         "role1": None, "role2": None, "rank_mode": "remove", "rank_roles": [], "channel": None,
         "members": {}, "requests": {}, "next_id": 1, "last_cycle": "",
-        "week_start": 0, "report_channel": None, "report": None, "income": 0,
+        "week_start": 0, "remind_hours": 24, "dm_cycle": "", "report_channel": None, "report": None, "income": 0,
         "access": {"review": {"users": [], "roles": []}, "manage": {"users": [], "roles": []}},
     },
     "log_channel": None,     # канал журнала действий (/audit channel)
@@ -700,6 +704,105 @@ class CollectView(discord.ui.View):
         self.add_item(ToggleButton(st))
 
 
+# ───────────────────────────── резервная копия на GitHub ─────────────────────────────
+# GITHUB_TOKEN и GITHUB_BACKUP_REPO («логин/репозиторий», только приватный). Копия — файл data.json в репозитории,
+# прежние версии остаются в истории коммитов. Токен нигде не выводится.
+BACKUP_FILE = "data.json"
+BACKUP_MINUTES = 10
+backup_state = {"sha": None, "hash": None, "at": 0, "error": None}
+
+
+def backup_enabled() -> bool:
+    return bool(os.getenv("GITHUB_TOKEN", "").strip() and os.getenv("GITHUB_BACKUP_REPO", "").strip())
+
+
+def github_request(method: str, path: str = "", body: Optional[dict] = None, raw: bool = False):
+    """Запрос к репозиторию копий. Возвращает (код, ответ)."""
+    repo = os.getenv("GITHUB_BACKUP_REPO", "").strip().strip("/")
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}{path}", method=method,
+        data=json.dumps(body).encode() if body else None,
+        headers={"Authorization": f"Bearer {os.getenv('GITHUB_TOKEN', '').strip()}",
+                 "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
+                 "User-Agent": "discord-bot-backup"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = r.read()
+            return r.status, data if raw else json.loads(data or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def check_private_repo():
+    code, info = github_request("GET")
+    if code != 200:
+        raise RuntimeError(f"репозиторий недоступен (код {code}): проверьте GITHUB_BACKUP_REPO и права токена")
+    if not info.get("private"):
+        raise RuntimeError("репозиторий открытый: данные бота можно хранить только в приватном")
+
+
+def restore_backup(path: Path):
+    """Если локальных данных нет, восстанавливает их из копии. При сбое останавливает запуск,
+    чтобы пустые данные не заменили копию."""
+    if not backup_enabled() or path.exists():
+        return
+    try:
+        check_private_repo()
+        code, data = github_request("GET", f"/contents/{BACKUP_FILE}", raw=True)
+        if code == 404:
+            return log.info("Копии на GitHub ещё нет: начинаю с пустых данных")
+        if code != 200:
+            raise RuntimeError(f"не удалось скачать копию (код {code})")
+        json.loads(data.decode("utf-8"))              # повреждённый файл не принимаем
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        log.info("Данные восстановлены из копии на GitHub")
+    except Exception as e:
+        raise SystemExit(f"Восстановление данных не удалось, запуск остановлен: {e}")
+
+
+def upload_backup(path: Path, force: bool = False) -> str:
+    """Отправляет копию, если данные изменились. Возвращает результат словами."""
+    if not path.exists():
+        return "файла данных ещё нет"
+    data = path.read_bytes()
+    if not any(k != "__global__" for k in json.loads(data.decode("utf-8"))):
+        return "данных пока нет, копию не меняю"
+    digest = hashlib.sha256(data).hexdigest()
+    if digest == backup_state["hash"] and not force:
+        return "изменений нет"
+    check_private_repo()
+    code, info = github_request("GET", f"/contents/{BACKUP_FILE}")
+    if code not in (200, 404):
+        raise RuntimeError(f"не удалось проверить копию (код {code})")
+    sha = info.get("sha") if code == 200 else None
+    blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    if sha != blob:
+        body = {"message": f"Копия данных {datetime.now(ZoneInfo('UTC')):%Y-%m-%d %H:%M} UTC",
+                "content": base64.b64encode(data).decode()}
+        if sha:
+            body["sha"] = sha
+        code, _ = github_request("PUT", f"/contents/{BACKUP_FILE}", body)
+        if code not in (200, 201):
+            raise RuntimeError(f"GitHub не принял копию (код {code}): нужно право Contents: Read and write")
+    backup_state.update(hash=digest, at=int(time.time()), error=None)
+    return "копия сохранена"
+
+
+async def run_backup(force: bool = False) -> str:
+    try:
+        return await asyncio.to_thread(upload_backup, DATA_FILE, force)
+    except Exception as e:                  # сеть, права, неверный репозиторий
+        backup_state["error"] = str(e)[:300]
+        log.warning("Резервная копия не сохранена: %s", e)
+        return f"ошибка: {backup_state['error']}"
+
+
+@tasks.loop(minutes=BACKUP_MINUTES)
+async def backup_loop():
+    await run_backup()
+
+
 # ───────────────────────────── бот ─────────────────────────────
 class CommunityBot(discord.Client):
     def __init__(self):
@@ -707,6 +810,7 @@ class CommunityBot(discord.Client):
         intents.members = os.getenv("MEMBERS_INTENT", "").strip() == "1"   # нужен только для налога по роли
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
+        restore_backup(DATA_FILE)
         self.store = Store(DATA_FILE)
         self._guilds_synced = False
         self.cmd_ids: dict[str, int] = {}    # название команды верхнего уровня -> ID (для упоминаний команд)
@@ -754,7 +858,7 @@ class CommunityBot(discord.Client):
         self.tree.add_command(tx)
         self.tree.add_command(sg)
         self.tree.add_command(ig)
-        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton, TaxMenuButton, IdeaButton, IdeaOpenButton, WelcomeHelpButton)   # кнопки штрафов работают и после перезапуска бота
+        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton, TaxMenuButton, IdeaButton, IdeaOpenButton, WelcomeHelpButton, TaxDMButton, DashButton)   # кнопки штрафов работают и после перезапуска бота
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
         log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
@@ -778,6 +882,9 @@ class CommunityBot(discord.Client):
         presence_loop.start()
         freeze_watch.start()
         fines_watch.start()
+        tax_watch.start()
+        if backup_enabled():
+            backup_loop.start()
         cleanup_loop.start()
         family_watch.start()
         creator_refresh.start()
@@ -819,6 +926,11 @@ class CommunityBot(discord.Client):
                 self.cmd_ids.update(found)
             elif found:
                 self.guild_cmd_ids[guild.id] = found
+
+    async def close(self):
+        if backup_enabled() and not self.is_closed():
+            await run_backup()              # последняя копия перед остановкой
+        await super().close()
 
     async def on_guild_join(self, guild: discord.Guild):
         try:
@@ -1661,10 +1773,18 @@ async def cmd_panel(i: discord.Interaction, channel: Optional[discord.TextChanne
 
 @ann.command(name="resync", description="Диагностика: обновить команды бота на сервере и показать, что зарегистрировано")
 @app_commands.describe(clear_global="Удалить глобальные копии команд (нужно, если команды показываются дважды)",
-                       server_id="Сервер из списка (другой сервер — только создатель бота)")
+                       server_id="Сервер из списка (другой сервер — только создатель бота)",
+                       all_servers="Обновить команды сразу на всех серверах (только создатель бота)")
 @app_commands.autocomplete(server_id=server_ac)
-async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_id: Optional[str] = None):
+async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_id: Optional[str] = None,
+                     all_servers: bool = False):
     await i.response.defer(ephemeral=True)
+    if all_servers:
+        if not is_creator(i.user):
+            return await follow(i, "🚫 Обновить команды на всех серверах может только создатель бота.", ephemeral=True)
+        if server_id:
+            return await follow(i, "❌ Выберите что-то одно: `server_id` или `all_servers`.", ephemeral=True)
+        return await resync_all(i, clear_global)
     guild, remote = i.guild, False
     if server_id and server_id.strip() != str(i.guild_id):
         if not is_creator(i.user):
@@ -1721,6 +1841,31 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
         page = f"{page}\n\n{block}" if page else block
     for text in pages + [page]:
         await follow(i, text, ephemeral=True)
+
+
+async def resync_all(i: discord.Interaction, clear_global: bool):
+    done, failed = [], []
+    for guild in list(bot.guilds):
+        if await bot.sync_guild(guild):
+            done.append(guild.name)
+            await audit(guild, bot.store.cfg(guild.id), i.user.id, "settings",
+                        "Синхронизация команд на всех серверах (`/ann resync`)", guild.id != i.guild_id)
+        else:
+            failed.append(f"{guild.name} (`{guild.id}`)")
+    text = f"✅ Команды обновлены на серверах: **{len(done)}** из {len(done) + len(failed)}."
+    if failed:
+        text += ("\n\n❌ Не получилось:\n" + "\n".join(f"▸ {x}" for x in failed)[:2500]
+                 + "\nСкорее всего, бот приглашён туда без scope `applications.commands`.")
+    if clear_global and failed:
+        text += "\n\n⚠️ Глобальные команды не удалял, чтобы эти серверы не остались без команд."
+    elif clear_global:
+        try:
+            await bot.http.bulk_upsert_global_commands(bot.application_id, [])
+            bot.cmd_ids.clear()
+            text += "\n\n🧹 Глобальные копии удалены: дублей больше нет."
+        except discord.HTTPException as e:
+            text += f"\n\n❌ Не удалось удалить глобальные команды: {e}"
+    await follow(i, text, ephemeral=True)
 
 
 # ───────────────────────────── списки составов (/roster) ─────────────────────────────
@@ -3203,9 +3348,9 @@ async def notify(guild: discord.Guild, cfg: dict, f: dict, event: str) -> str:
         log.warning("Уведомление по штрафу #%s не отправлено: участник %s не найден на сервере", f["id"], f["user"])
         return "left"
     title, text, colour = NOTIFY[event]
-    lines = [f"**Штраф #{f['id']}** · {money(cfg, f['amount'])}", f["reason"]]
+    lines = [f"**Штраф #{f['id']}** · {money(cfg, f['amount'])}", f"📝 **Причина:** {f['reason']}"]
     if f.get("note") and event not in ("approve", "issued"):
-        lines.append(f"💬 {f['note']}")
+        lines.append(f"💬 **Примечание:** {f['note']}")
     if f.get("due") and f["status"] == "active":
         lines.append(f"Срок оплаты: <t:{f['due']}:f> (<t:{f['due']}:R>)")
     if text:
@@ -3364,12 +3509,12 @@ def fine_field(cfg: dict, f: dict, can_see: bool, with_user: bool = False):
     lines = []
     if with_user:
         lines.append(f"Участник: <@{f['user']}>")
-    lines += [f["reason"] if can_see else "🔒 причина скрыта",
+    lines += [f"📝 **Причина:** {f['reason'] if can_see else '🔒 скрыта'}",
               f"Выписал <@{f['issuer']}> · <t:{f['created']}:d>"]
     if f["status"] == "active" and f.get("due"):
         lines.append(f"Срок оплаты: <t:{f['due']}:d> (<t:{f['due']}:R>)")
     if f.get("note"):
-        lines.append(f"💬 {f['note']}")
+        lines.append(f"💬 **Примечание:** {f['note']}")
     return f"#{f['id']} · {money(cfg, f['amount'])} · {emoji} {name}{late}", "\n".join(lines)[:1024]
 
 
@@ -3509,7 +3654,7 @@ async def decide(guild: discord.Guild, cfg: dict, f: dict, actor: discord.Member
         "appealno": ("active", "Обжалование отклонено"),
     }[act]
     f["status"] = res[0]
-    f["note"] = f"{res[1]}: {note}" if note and act not in ("approve", "payok") else (
+    f["note"] = f"{res[1]}. {'Комментарий' if act in ('approve', 'payok') else 'Причина'}: {note}" if note and act not in ("approve", "payok") else (
         res[1] if act in ("reject", "payno", "appealok", "appealno") else "")
     if act == "appealno":
         f["appealed"] = True
@@ -3816,15 +3961,15 @@ async def cmd_f_issue(i: discord.Interaction, user: discord.Member, amount: app_
          "issuer": i.user.id, "created": now, "updated": now, "note": "", "appealed": False, "history": [],
          "req": None, "due_days": days, "due": None, "remind": {"soon": False, "overdue": False}}
     fi["items"][str(fid)] = f
-    fine_event(f, i.user.id, "Штраф выписан", reason)
+    fine_event(f, i.user.id, "Штраф выписан", f"причина: {reason.strip()}")
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "fines",
-                f"Выписан штраф #{fid} на {user.mention}: {money(cfg, amount)} — {reason.strip()}",
+                f"Выписан штраф #{fid} на {user.mention}: {money(cfg, amount)}. Причина: {reason.strip()}",
                 override_fines(i.user, cfg, None, "issue"))
     dm = await notify(i.guild, cfg, f, "issued")
     eff = days if days is not None else fi["due_days"]
     await say(i, 
-        f"✅ Штраф **#{fid}** на {user.mention}: **{money(cfg, amount)}** — {reason.strip()}\n"
+        f"✅ Штраф **#{fid}** на {user.mention}: **{money(cfg, amount)}**\n📝 **Причина:** {reason.strip()}\n"
         f"Статус: {' '.join(FINE_STATUSES['pending'])}. Он появился в профиле участника и ждёт одобрения "
         f"уполномоченных ({cmd_mention('fines queue')}).\n"
         + (f"Срок оплаты: {eff} дн. после одобрения." if eff else "Срок оплаты не задан.") + f"\n{NOTIFY_RESULT[dm]}",
@@ -3928,18 +4073,19 @@ async def cmd_f_cancel(i: discord.Interaction, number: int, reason: Optional[app
         return await say(i, 
             f"ℹ️ Штраф #{number} уже «{FINE_STATUSES[f['status']][1]}»: отменять нечего.", ephemeral=True)
     f["status"] = "cancelled"
-    f["note"] = "Штраф отменён уполномоченным" + (f": {reason.strip()}" if reason else "")
-    fine_event(f, i.user.id, "Штраф отменён", reason or "")
+    f["note"] = "Штраф отменён уполномоченным" + (f". Причина: {reason.strip()}" if reason else "")
+    fine_event(f, i.user.id, "Штраф отменён", f"причина: {reason.strip()}" if reason else "")
     if f.get("req") and not f["req"].get("decision"):    # закрываем висящую заявку в канале
         f["req"]["decision"] = {"by": i.user.id, "ts": int(time.time()), "text": "Штраф отменён уполномоченным",
                                 "ok": False}
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "fines",
-                f"Штраф #{number} (<@{f['user']}>) отменён" + (f": {reason.strip()}" if reason else ""),
+                f"Штраф #{number} (<@{f['user']}>) отменён" + (f". Причина: {reason.strip()}" if reason else ""),
                 is_creator(i.user) and not edit_ok(i.user, cfg, f, creator=False))
     await sync_request(i.guild, cfg, f)
     await notify(i.guild, cfg, f, "cancel")
-    await say(i, f"✅ Штраф #{number} отменён.", ephemeral=True)
+    await say(i, f"✅ Штраф #{number} отменён." + (f"\n📝 **Причина отмены:** {reason.strip()}" if reason else ""),
+              ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 LIST_STATUS_CHOICES = ([app_commands.Choice(name="Все", value="all"),
@@ -5768,7 +5914,8 @@ async def cmd_tax_exempt(i: discord.Interaction, user: discord.Member,
                        roster="Список составов (если источник — список)", role="Роль плательщиков (если источник — роль)",
                        role1="Штрафная роль №1", role2="Штрафная роль №2", rank_mode="Что делать с рангом",
                        channel="Канал заявок на оплату", week_start="С какого дня начинается неделя",
-                       report_channel="Канал сводки (по умолчанию — канал заявок)")
+                       report_channel="Канал сводки (по умолчанию — канал заявок)",
+                       remind_hours="За сколько часов напоминать неоплатившим в ЛС (0 — выключить)")
 @app_commands.choices(source=[app_commands.Choice(name="Список /roster", value="roster"),
                               app_commands.Choice(name="Роль Discord", value="role")],
                       rank_mode=[app_commands.Choice(name="Снимать ранг и возвращать после оплаты", value="remove"),
@@ -5782,7 +5929,8 @@ async def cmd_tax_settings(i: discord.Interaction, enabled: Optional[bool] = Non
                            role2: Optional[discord.Role] = None, rank_mode: Optional[app_commands.Choice[str]] = None,
                            channel: Optional[discord.TextChannel] = None,
                            week_start: Optional[app_commands.Choice[int]] = None,
-                           report_channel: Optional[discord.TextChannel] = None):
+                           report_channel: Optional[discord.TextChannel] = None,
+                           remind_hours: Optional[app_commands.Range[int, 0, 144]] = None):
     cfg = bot.store.cfg(i.guild_id)
     ok, why = ann_decision(i.user, cfg, "tax_settings")
     if not ok:
@@ -5791,7 +5939,7 @@ async def cmd_tax_settings(i: discord.Interaction, enabled: Optional[bool] = Non
     new = {"amount": amount, "source": source and source.value, "roster": roster, "role": role and role.id,
            "role1": role1 and role1.id, "role2": role2 and role2.id, "rank_mode": rank_mode and rank_mode.value,
            "channel": channel and channel.id, "week_start": week_start.value if week_start else None,
-           "report_channel": report_channel and report_channel.id}
+           "report_channel": report_channel and report_channel.id, "remind_hours": remind_hours}
     errors = []
     if roster is not None and roster not in cfg["rosters"]:
         errors.append("такого списка нет, выберите из подсказок")
@@ -5824,7 +5972,8 @@ async def cmd_tax_settings(i: discord.Interaction, enabled: Optional[bool] = Non
         f"**Ранговые роли:** {' '.join(f'<@&{x}>' for x in t['rank_roles']) or 'не заданы'}\n"
         f"**Канал заявок:** {ref(t['channel'], '#')}\n"
         f"**Канал сводки:** {ref(t['report_channel'] or t['channel'], '#')}\n"
-        f"**Неделя начинается:** {WEEKDAY_NAMES[t['week_start']].lower()}"))
+        f"**Неделя начинается:** {WEEKDAY_NAMES[t['week_start']].lower()}\n"
+        f"**Напоминание в ЛС:** {'за %d ч.' % t['remind_hours'] if t['remind_hours'] else 'выключено'}"))
     if changed:
         await audit(i.guild, cfg, i.user.id, "tax", "Изменены настройки налога")
     await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
@@ -5959,8 +6108,9 @@ def tax_card(cfg: dict, member, guild_id: Optional[int] = None) -> discord.ui.La
 
 
 class TaxPayModal(discord.ui.Modal):
-    def __init__(self):
+    def __init__(self, guild_id: Optional[int] = None):
         super().__init__(title="Оплата налога")
+        self.guild_id = guild_id           # задан, когда окно открыто из личных сообщений
         self.weeks = discord.ui.Label(text="За сколько недель", component=discord.ui.TextInput(
             placeholder="Например: 1", max_length=3))
         self.proof = _file_label("Скриншот перевода", True)
@@ -5975,6 +6125,12 @@ class TaxPayModal(discord.ui.Modal):
         files = self.proof.component.values
         if not files:
             return await say(i, "❌ Приложите скриншот.", ephemeral=True)
+        if self.guild_id:
+            guild = bot.get_guild(self.guild_id)
+            member = guild and await resolve_member(guild, i.user.id)
+            if not member:
+                return await say(i, "❌ Вас нет на этом сервере.", ephemeral=True)
+            i = SimpleNamespace(guild=guild, guild_id=guild.id, user=member, response=i.response, followup=i.followup)
         await submit_tax(i, int(raw), files[0], self.comment.component.value or None)
 
 
@@ -6563,6 +6719,179 @@ async def cmd_c_welcome(i: discord.Interaction):
               allowed_mentions=discord.AllowedMentions.none())
 
 
+# ───────────────────────────── личное напоминание о налоге ─────────────────────────────
+class TaxDMButton(discord.ui.DynamicItem[discord.ui.Button], template=r"taxdm:(?P<gid>\d+)"):
+    """Кнопка «Оплатить» в личных сообщениях: сервер берётся из самой кнопки."""
+    def __init__(self, gid: int):
+        super().__init__(discord.ui.Button(label="Оплатить налог", emoji="💰", style=discord.ButtonStyle.success,
+                                           custom_id=f"taxdm:{gid}"))
+        self.gid = gid
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(int(match["gid"]))
+
+    async def callback(self, i: discord.Interaction):
+        guild = bot.get_guild(self.gid)
+        if not guild or not bot.store.cfg(self.gid)["tax"]["enabled"]:
+            return await say(i, "ℹ️ Учёт налога на этом сервере сейчас недоступен.", ephemeral=True)
+        if not HAS_FILE_UPLOAD:
+            return await say(i, "ℹ️ Оплатите на сервере командой `/tax pay`.", ephemeral=True)
+        await i.response.send_modal(TaxPayModal(self.gid))
+
+
+async def tax_dm_remind(guild: discord.Guild, cfg: dict) -> int:
+    """За заданное число часов до объявления пишет тем, кто не оплатил. Один раз на неделю."""
+    t = cfg["tax"]
+    if not (t["enabled"] and t["remind_hours"]):
+        return 0
+    nxt = upcoming(cfg)
+    cycle = nxt.date().isoformat()
+    if t["dm_cycle"] == cycle or t["last_cycle"] == cycle:
+        return 0
+    if datetime.now(ZoneInfo(cfg["tz"])) < nxt - timedelta(hours=t["remind_hours"]):
+        return 0
+    t["dm_cycle"] = cycle             # отмечаем до отправки, чтобы не писать дважды
+    bot.store.save()
+    sent = 0
+    for uid in tax_payers(guild, cfg):
+        level = tax_shortfall(cfg, uid, cycle)
+        if not level or uid in cfg["fines"]["dm_off"]:
+            continue
+        member = await resolve_member(guild, uid)
+        if member is None or member.bot:
+            continue
+        debt = t["members"].get(str(uid), {}).get("debt", 0)
+        weeks = max(1, debt + 1 - tax_pending(cfg, uid))
+        e = discord.Embed(
+            title="⏰ Напоминание о налоге", colour=style_colour(guild.id, "tax", discord.Colour.gold()),
+            description=(f"Налог за неделю **{fmt_week(cfg, nxt.date())}** ещё не оплачен.\n"
+                         f"**К оплате:** {money(cfg, weeks * t['amount'])}\n"
+                         f"**Успеть до:** <t:{int(nxt.timestamp())}:f> (<t:{int(nxt.timestamp())}:R>)"))
+        e.set_footer(text=f"Сервер «{guild.name}» · отключить личные уведомления: /fines notify")
+        view = discord.ui.View(timeout=None)
+        view.add_item(TaxDMButton(guild.id))
+        try:
+            await member.send(embed=e, view=view)
+            sent += 1
+        except discord.HTTPException:
+            pass
+    if sent:
+        await audit(guild, cfg, 0, "tax", f"Напоминание о налоге отправлено в личные сообщения: {sent}")
+    return sent
+
+
+@tasks.loop(minutes=1)
+async def tax_watch():
+    for gid in list(bot.store.data):
+        guild = bot.get_guild(int(gid))
+        if guild:
+            try:
+                await tax_dm_remind(guild, bot.store.cfg(guild.id))
+            except Exception:
+                log.exception("Напоминание о налоге не отправлено (guild %s)", gid)
+
+
+@tax_watch.before_loop
+async def before_tax_watch():
+    await bot.wait_until_ready()
+
+
+# ───────────────────────────── кабинет лидера (/dashboard) ─────────────────────────────
+DASH_BUTTONS = {"tax": ("Налог", "💰"), "report": ("Сводка", "📊"), "fines": ("Штрафы", "💳"),
+                "ideas": ("Предложения", "💡"), "refresh": ("Обновить", "🔄")}
+
+
+def dash_sections(member: discord.Member, cfg: dict) -> list:
+    out = []
+    if cfg["tax"]["enabled"] and (tax_ok(member, cfg, "review") or tax_ok(member, cfg, "manage")):
+        out.append("tax")
+    if fines_ok(member, cfg, "review"):
+        out.append("fines")
+    if idea_ok(member, cfg):
+        out.append("ideas")
+    return out
+
+
+def dashboard(guild: discord.Guild, cfg: dict, member: discord.Member) -> tuple:
+    sections = dash_sections(member, cfg)
+    e = discord.Embed(title="🎛 Кабинет лидера", colour=discord.Colour.from_rgb(88, 101, 242),
+                      timestamp=discord.utils.utcnow())
+    if guild.icon:
+        e.set_thumbnail(url=guild.icon.url)
+    nxt = upcoming(cfg)
+    e.description = f"📣 Ближайшее объявление: <t:{int(nxt.timestamp())}:f> (<t:{int(nxt.timestamp())}:R>)"
+    if "tax" in sections:
+        cycle = tax_cycle(cfg)
+        levels = [tax_shortfall(cfg, u, cycle) for u in tax_payers(guild, cfg)]
+        debt = sum(r.get("debt", 0) for r in cfg["tax"]["members"].values()) * cfg["tax"]["amount"]
+        waiting = sum(1 for q in cfg["tax"]["requests"].values() if q["status"] == "pending")
+        e.add_field(name="💰 Налог", value=(f"Не оплатили: **{sum(1 for x in levels if x)}** из {len(levels)}\n"
+                                           f"Заявок на проверке: **{waiting}**\nОбщий долг: **{money(cfg, debt)}**"))
+    if "fines" in sections:
+        items = list(cfg["fines"]["items"].values())
+        count = lambda s: sum(1 for f in items if f["status"] == s)
+        e.add_field(name="💳 Штрафы", value=(f"Ждут решения: **{count('pending') + count('payment') + count('appeal')}**\n"
+                                            f"К оплате: **{count('active')}**\n"
+                                            f"Просрочено: **{sum(1 for f in items if is_overdue(f))}**"))
+    if "ideas" in sections:
+        ideas = [x["status"] for x in cfg["ideas"]["items"].values()]
+        e.add_field(name="💡 Предложения", value=f"Новых: **{ideas.count('new')}**\nВ работе: **{ideas.count('work')}**")
+    acts = [s for s in sections]
+    if "tax" in acts:
+        acts.insert(1, "report")
+    view = discord.ui.View(timeout=None)
+    for act in acts + ["refresh"]:
+        view.add_item(DashButton(act))
+    return e, view
+
+
+class DashButton(discord.ui.DynamicItem[discord.ui.Button], template=r"dash:(?P<act>tax|report|fines|ideas|refresh)"):
+    def __init__(self, act: str):
+        label, emoji = DASH_BUTTONS[act]
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, custom_id=f"dash:{act}",
+                                           style=discord.ButtonStyle.secondary))
+        self.act = act
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(match["act"])
+
+    async def callback(self, i: discord.Interaction):
+        cfg = bot.store.cfg(i.guild_id)
+        if not dash_sections(i.user, cfg):
+            return await say(i, "🚫 У вас нет доступа к кабинету лидера.", ephemeral=True)
+        if self.act == "refresh":
+            embed, view = dashboard(i.guild, cfg, i.user)
+            return await redraw(i, embed=embed, view=view)
+        # каждая команда сама проверяет права
+        command = {"tax": cmd_tax_list, "report": cmd_tax_report, "fines": cmd_f_queue, "ideas": cmd_idea_list}
+        await command[self.act].callback(i)
+
+
+@bot.tree.command(name="dashboard", description="Кабинет лидера: налог, штрафы и предложения в одной карточке")
+@app_commands.guild_only()
+async def cmd_dashboard(i: discord.Interaction):
+    cfg = bot.store.cfg(i.guild_id)
+    if not dash_sections(i.user, cfg):
+        return await say(i, "🚫 У вас нет доступа к кабинету лидера: он для тех, кто проверяет налог, штрафы "
+                            "или предложения.", ephemeral=True)
+    embed, view = dashboard(i.guild, cfg, i.user)
+    await say(i, embed=embed, view=view, ephemeral=True)
+
+
+@cg.command(name="backup", description="Сохранить копию данных на GitHub сейчас")
+async def cmd_c_backup(i: discord.Interaction):
+    if not backup_enabled():
+        return await say(i, "ℹ️ Копии не настроены: задайте на хостинге `GITHUB_TOKEN` и `GITHUB_BACKUP_REPO`.",
+                         ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    bot.store.save()
+    result = await run_backup(force=True)
+    when = f"\nПоследнее успешное сохранение: <t:{backup_state['at']}:R>" if backup_state["at"] else ""
+    await follow(i, f"{'❌' if result.startswith('ошибка') else '✅'} Резервная копия: {result}.{when}", ephemeral=True)
+
+
 # ───────────────────────────── справка (/help) ─────────────────────────────
 # Названия, описания и параметры команд берутся прямо из зарегистрированных команд, поэтому справка не устаревает.
 # Здесь хранятся только категории, назначение, примеры и «кто может». При запуске бот предупреждает в логе,
@@ -6589,6 +6918,7 @@ HELP_WHO = {   # ключ: (кому доступно словами, прове
     "all": ("всем участникам", lambda u, c: True),
     "tax_staff": ("проверяющим оплату и вносящим вручную (`/tax access`)", lambda u, c: tax_ok(u, c, "review") or tax_ok(u, c, "manage")),
     "ideas_staff": ("тем, кто рассматривает предложения (`/suggest access`)", lambda u, c: idea_ok(u, c)),
+    "staff_any": ("тем, кто проверяет налог, штрафы или предложения", lambda u, c: bool(dash_sections(u, c))),
     "tax_manage": ("тем, кто вносит вручную (`/tax access`)", lambda u, c: tax_ok(u, c, "manage")),
     "manager": ("управляющим (право «Управление сервером»), владельцу и создателю; при заморозке — «контролёрам»", lambda u, c: _ANN(u, c)),
     "manager_read": ("управляющим, владельцу и создателю (работает и при заморозке)", lambda u, c: _ANN(u, c, "status")),
@@ -6653,6 +6983,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
     "overview": [
         ('help', 'Когда не помните, какие команды есть и что они делают.',
          '/help category:Заморозка', 'all'),
+        ('dashboard', 'Лидеру и проверяющим: долги, заявки и предложения в одной карточке.',
+         '/dashboard', 'staff_any'),
         ('me', 'Когда хотите разом увидеть свои штрафы, составы и семью.',
          '/me', 'all'),
     ],
@@ -6689,8 +7021,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/ann panel channel:#управление', 'manager'),
         ('ann status', 'Быстро проверить, всё ли настроено: расписание, права, заморозка, штрафы.',
          '/ann status', 'manager_read'),
-        ('ann resync', 'Если новые команды не появились в списке Discord: на этом сервере или на другом (создатель, по ID).',
-         '/ann resync server_id:(из списка)', 'resync'),
+        ('ann resync', 'Если новые команды не появились в списке Discord: на этом, на другом или сразу на всех (создатель).',
+         '/ann resync all_servers:True', 'resync'),
     ],
     "access": [
         ('ann access_fill_warn1', 'Назначьте тех, кто ведёт список «Предупреждение #1»: роль или конкретных людей.',
@@ -6844,6 +7176,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
         ('creator health', 'Если бот молчит или не пингует: проверить права в каналах.',
          '/creator health', 'creator'),
         ('creator welcome', 'Посмотреть приветствие для новых серверов.', '/creator welcome', 'creator'),
+        ('creator backup', 'Сохранить копию данных прямо сейчас, например перед обновлением.',
+         '/creator backup', 'creator'),
         ('creator info', 'Проверить, какая версия запущена и жив ли бот.',
          '/creator info', 'creator'),
         ('creator presence_set', 'Показать в профиле бота, чем он «занимается».',
