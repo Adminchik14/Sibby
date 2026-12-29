@@ -41,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "23.0001-alpha"
+BOT_VERSION = "23.0002-alpha"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -185,6 +185,8 @@ DEFAULTS = {
     "vacations": {"channel": None, "items": {}, "next_id": 1, "shown": []},   # отпуска (кнопка в /me)
     "digest": {"channel": None, "last": ""},      # итоги недели семьи
     "proofs": {},            # отпечатки присланных скриншотов
+    "events": {"channel": None, "role": None, "items": {}, "next_id": 1, "stats": {},   # сборы (/event)
+               "access": {"users": [], "roles": []}},
     "ideas": {               # предложения (/suggest ...)
         "channel": None, "anonymous": False, "cooldown": 10, "items": {}, "next_id": 1,
         "access": {"users": [], "roles": []},
@@ -230,6 +232,7 @@ PARTS = [
     "12_extras",     # Отпуска, скриншоты, итоги недели, ошибки, восстановление, история
     "13_manage",     # Панели составов и создателя
     "14_help",       # Справка
+    "15_events",     # Сборы: лига семей и облава
 ]
 
 
