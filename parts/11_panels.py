@@ -261,6 +261,7 @@ SETUP_PAGES = {
     "roles": ("🎖 Налог: роли", "Штрафные и ранговые роли"),
     "fineset": ("💳 Штрафы", "Правила, уведомления, валюта и срок"),
     "ideas": ("💡 Предложения", "Канал, пауза и анонимность"),
+    "events": ("🎮 Сборы", "Канал и роль для сборов на лигу и облаву"),
     "style": ("🖌 Оформление", "Цвета и баннеры сообщений"),
     "cleanup": ("🧹 Очистка", "Журнал, завершённые штрафы и автоочистка"),
     "access": ("🔑 Доступы", "Кому что разрешено: выберите действие"),
@@ -272,6 +273,7 @@ ACCESS_TARGETS.update({
     "fines_issue": ("Штрафы: выписывать", lambda c: c["fines"]["access"]["issue"]),
     "fines_review": ("Штрафы: рассматривать", lambda c: c["fines"]["access"]["review"]),
     "ideas": ("Предложения: рассматривать", lambda c: c["ideas"]["access"]),
+    "events": ("Сборы: создавать и вести", lambda c: c["events"]["access"]),
 })
 
 
@@ -317,6 +319,8 @@ def setup_embed(guild: discord.Guild, cfg: dict, page: str) -> discord.Embed:
         "ideas": [("Канал", ch(cfg["ideas"]["channel"])),
                   ("Пауза", f"{cfg['ideas']['cooldown']} мин."),
                   ("Анонимные", "разрешены" if cfg["ideas"]["anonymous"] else "запрещены")],
+        "events": [("Канал", ch(cfg["events"]["channel"]) if cfg["events"]["channel"] else "где вызвана `/event`"),
+                   ("Пинг роли", role(cfg["events"]["role"])), ("Организаторы", "раздел «Доступы»")],
         "style": lambda: [(n, ("#" + cfg["style"]["colours"][k] if k in cfg["style"]["colours"] else "обычный цвет")
                            + (" · баннер" if k in cfg["style"]["banners"] else "")) for k, n in STYLE_NAMES.items()],
         "cleanup": lambda: [("Записей в журнале", str(len(cfg["journal"])))] + [
@@ -576,6 +580,12 @@ class SetupView(discord.ui.View):
             c["ideas"]["anonymous"] = not c["ideas"]["anonymous"]
         self.toggle_button(3, f"Анонимные: {'да' if cfg['ideas']['anonymous'] else 'нет'}", toggle,
                            "анонимные предложения переключены", discord.ButtonStyle.secondary)
+
+    def page_events(self, guild, cfg):
+        self.channel(guild, 1, "Канал сборов (пусто — текущий)", cfg["events"]["channel"],
+                     lambda c, v: c["events"].__setitem__("channel", v))
+        self.roles(guild, 2, "Роль, которую пинговать", [cfg["events"]["role"]],
+                   lambda c, v: c["events"].__setitem__("role", v[0].id if v else None), many=False)
 
     def page_style(self, guild, cfg):
         kind = self.action if self.action in STYLE_NAMES else "success"

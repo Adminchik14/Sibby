@@ -231,6 +231,8 @@ def digest_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
                               if int(a) < rec["with"] and rec["since"] >= week_ago])
     add("🎉 Годовщины на этой неделе", [f"{d:%d.%m} · <@{a}> и <@{b}> — {y} г." for d, a, b, y in
                                          anniversaries(cfg, today)])
+    active = sorted(((event_count(st, 7), int(u)) for u, st in cfg["events"]["stats"].items()), reverse=True)
+    add("🏆 Самые активные на сборах", [f"<@{u}> — {k}" for k, u in active[:5] if k])
     add("🌴 В отпуске", [" ".join(f"<@{u}>" for u in sorted(away_now(cfg))[:30])] if away_now(cfg) else [])
     if not e.fields:
         e.description += "\nНеделя прошла спокойно."

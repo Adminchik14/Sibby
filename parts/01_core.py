@@ -28,6 +28,8 @@ class Store:
             for k, v in DEFAULTS[section].items():
                 c.setdefault(section, {}).setdefault(k, copy.deepcopy(v))
         c.setdefault("proofs", {})
+        for k, v in DEFAULTS["events"].items():
+            c.setdefault("events", {}).setdefault(k, copy.deepcopy(v))
         for k, v in DEFAULTS["ideas"].items():
             c["ideas"].setdefault(k, copy.deepcopy(v))
         for k, v in DEFAULTS["tax"].items():
@@ -126,10 +128,10 @@ def override_for(member: discord.Member, cfg: dict, action: str) -> bool:
 # ───────────────────────────── журнал действий и привилегий ─────────────────────────────
 JOURNAL_MAX = 300
 KIND_EMOJI = {"cleanup": "🧹", "fines": "💸", "freeze": "❄️", "immunity": "🛡", "access": "🔐", "creator": "👑", "action": "📋",
-              "settings": "⚙️", "roster": "📚", "publish": "📣", "tax": "💰", "ideas": "💡", "vacation": "🌴"}
+              "settings": "⚙️", "roster": "📚", "publish": "📣", "tax": "💰", "ideas": "💡", "vacation": "🌴", "events": "🎮"}
 KIND_NAMES = {"cleanup": "Очистка хранилища", "fines": "Штрафы", "freeze": "Заморозка", "immunity": "Иммунитет и привилегии", "access": "Выдача доступа",
               "creator": "Действия создателя", "action": "Сбор и объявления", "settings": "Настройки",
-              "roster": "Списки составов", "publish": "Публикации", "tax": "Налог", "ideas": "Предложения", "vacation": "Отпуска"}
+              "roster": "Списки составов", "publish": "Публикации", "tax": "Налог", "ideas": "Предложения", "vacation": "Отпуска", "events": "Сборы"}
 
 
 def cmd_mention(path: str, guild_id: Optional[int] = None) -> str:

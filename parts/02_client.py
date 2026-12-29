@@ -50,7 +50,7 @@ class CommunityBot(discord.Client):
         self.tree.add_command(fm)
         self.tree.add_command(tx)
         self.tree.add_command(ig)
-        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton, TaxMenuButton, IdeaButton, IdeaOpenButton, WelcomeHelpButton, TaxDMButton, DashButton, VacationButton, VacationDecision)   # кнопки штрафов работают и после перезапуска бота
+        self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton, TaxMenuButton, IdeaButton, IdeaOpenButton, WelcomeHelpButton, TaxDMButton, DashButton, VacationButton, VacationDecision, EventButton)   # кнопки штрафов работают и после перезапуска бота
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
         log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
@@ -75,6 +75,7 @@ class CommunityBot(discord.Client):
         freeze_watch.start()
         fines_watch.start()
         tax_watch.start()
+        event_watch.start()
         if backup_enabled():
             backup_loop.start()
         cleanup_loop.start()

@@ -385,7 +385,8 @@ def channel_problems(guild: discord.Guild, cfg: dict) -> tuple:
               ("Семейные команды", cfg["family"]["channel"], base),
               ("Заявки по налогу", cfg["tax"]["channel"], base + ["attach_files"]),
               ("Сводка по налогу", cfg["tax"]["report_channel"], base),
-              ("Предложения", cfg["ideas"]["channel"], base + ["attach_files"])]
+              ("Предложения", cfg["ideas"]["channel"], base + ["attach_files"]),
+              ("Сборы", cfg["events"]["channel"], base)]
     wanted += [(f"Список «{r['name']}»", r["channel_id"], base + ["read_message_history"])
                for r in cfg["rosters"].values() if r["message_id"]]
     names = {"view_channel": "Просмотр канала", "send_messages": "Отправка сообщений",
