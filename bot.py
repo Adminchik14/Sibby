@@ -41,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "21.0"
+BOT_VERSION = "21.1"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -5719,10 +5719,12 @@ async def tax_commit(guild: discord.Guild, cfg: dict, cycle: str, lists: dict):
     await audit(guild, cfg, 0, "tax", f"Налог за {cycle} подведён: предупреждений {len(penalized)}")
     await tax_report(guild, cfg, problems)
     await tax_send_report(guild, cfg)
+    await live_update(guild, cfg)
 
 
 async def tax_refresh_collect(guild: discord.Guild, cfg: dict, uid: int):
-    """Пересчитывает одного участника в открытом сборе, не трогая остальные правки."""
+    """Пересчитывает одного участника в открытом сборе, не трогая остальные правки. Заодно обновляет живую карточку."""
+    await live_update(guild, cfg)          # сразу, не дожидаясь проверки по таймеру
     st = cfg["state"]
     if not st or st.get("closed") or not st.get("tax") or uid not in tax_payers(guild, cfg):
         return
@@ -6903,9 +6905,12 @@ async def tax_watch():
         if guild:
             try:
                 await tax_dm_remind(guild, bot.store.cfg(guild.id))
-                await live_update(guild, bot.store.cfg(guild.id))
             except Exception:
                 log.exception("Напоминание о налоге не отправлено (guild %s)", gid)
+            try:                  # отдельно: сбой напоминания не должен останавливать карточку
+                await live_update(guild, bot.store.cfg(guild.id))
+            except Exception:
+                log.exception("Живая карточка не обновлена (guild %s)", gid)
 
 
 @tax_watch.before_loop
@@ -7523,6 +7528,11 @@ def live_data(guild: discord.Guild, cfg: dict) -> tuple:
     return cycle, total, paid, waiting, int(upcoming(cfg).timestamp())
 
 
+def live_sig(cfg: dict, data: tuple) -> str:
+    """Всё, от чего зависит вид карточки: если строка не изменилась, сообщение не редактируется."""
+    return "|".join(map(str, (*data, cfg["tax"]["amount"], cfg["tax"]["week_start"])))
+
+
 def live_view(guild: discord.Guild, cfg: dict, data: tuple) -> discord.ui.LayoutView:
     cycle, total, paid, waiting, deadline = data
     share = paid / total if total else 0
@@ -7543,7 +7553,7 @@ async def live_update(guild: discord.Guild, cfg: dict):
     if not (live and cfg["tax"]["enabled"]):
         return
     data = live_data(guild, cfg)
-    sig = "|".join(map(str, data))
+    sig = live_sig(cfg, data)
     ch = guild.get_channel(live["channel"])
     if sig == live.get("sig") or ch is None:
         return
@@ -7573,7 +7583,7 @@ async def cmd_tax_live(i: discord.Interaction):
         msg = await i.channel.send(view=live_view(i.guild, cfg, data), allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException:
         return await follow(i, "❌ Не удалось отправить сюда: проверьте права бота.", ephemeral=True)
-    cfg["tax"]["live"] = {"channel": i.channel.id, "message": msg.id, "sig": "|".join(map(str, data))}
+    cfg["tax"]["live"] = {"channel": i.channel.id, "message": msg.id, "sig": live_sig(cfg, data)}
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "tax", "Опубликована живая карточка налоговой недели")
     await follow(i, "✅ Карточка опубликована. Прежняя, если была, больше не обновляется.", ephemeral=True)
