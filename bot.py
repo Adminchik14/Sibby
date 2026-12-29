@@ -41,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "22.0003-alpha"
+BOT_VERSION = "22.0004-alpha"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -716,6 +716,18 @@ def backup_enabled() -> bool:
     return bool(os.getenv("GITHUB_TOKEN", "").strip() and os.getenv("GITHUB_BACKUP_REPO", "").strip())
 
 
+def backup_zone() -> str:
+    """Часовой пояс для дат копий (общий на весь бот)."""
+    return bot.store.glob.get("backup_tz") or "UTC"
+
+
+def backup_time(when: datetime) -> str:
+    zone = backup_zone()
+    offset = when.astimezone(ZoneInfo(zone)).strftime("%z")
+    label = "UTC" if zone == "UTC" else f"UTC{offset[:3]}:{offset[3:]}"
+    return f"{when.astimezone(ZoneInfo(zone)):%d.%m.%Y %H:%M} {label}"
+
+
 def github_request(method: str, path: str = "", body: Optional[dict] = None, raw: bool = False):
     """Запрос к репозиторию копий. Возвращает (код, ответ)."""
     repo = os.getenv("GITHUB_BACKUP_REPO", "").strip().strip("/")
@@ -778,7 +790,7 @@ def upload_backup(path: Path, force: bool = False) -> str:
     sha = info.get("sha") if code == 200 else None
     blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
     if sha != blob:
-        body = {"message": f"Копия данных {datetime.now(ZoneInfo('UTC')):%Y-%m-%d %H:%M} UTC",
+        body = {"message": f"Копия данных {backup_time(datetime.now(ZoneInfo('UTC')))}",
                 "content": base64.b64encode(data).decode()}
         if sha:
             body["sha"] = sha
@@ -7068,7 +7080,7 @@ async def version_ac(i: discord.Interaction, current: str) -> list[app_commands.
     out = []
     for sha, date in versions_cache["items"]:
         when = datetime.fromisoformat(date.replace("Z", "+00:00"))
-        name = f"{when:%d.%m.%Y %H:%M} UTC · {sha[:7]}"
+        name = f"{backup_time(when)} · {sha[:7]}"
         if current.lower() in name.lower():
             out.append(app_commands.Choice(name=name, value=sha))
     return out[:25]
@@ -7491,6 +7503,7 @@ def creator_embed(page: str, server: int) -> discord.Embed:
                 ("Иммунитет владельца", "включён" if cfg["owner_immunity"] else "выключен")]
     else:
         rows = [("Копии", "настроены" if backup_enabled() else "не настроены"),
+                ("Часовой пояс дат", backup_zone()),
                 ("Последнее сохранение", f"<t:{backup_state['at']}:R>" if backup_state["at"] else "ещё не было")]
         if backup_state["error"]:
             rows.append(("Ошибка", backup_state["error"]))
@@ -7590,6 +7603,16 @@ class CreatorPanel(PanelBase):
         self.act(3, "Снять заморозку", cmd_c_unfreeze, sid, style=discord.ButtonStyle.danger)
 
     def page_backup(self):
+        zones = [("UTC", "UTC")] + [(z, f"{label} ({tz_offset_label(z)})") for label, z in TZ_POPULAR if z != "UTC"]
+
+        async def zone(i, v):
+            if not is_creator(i.user):
+                return await say(i, CREATOR_DENY, ephemeral=True)
+            bot.store.glob["backup_tz"] = v
+            bot.store.save()
+            self.versions = []              # названия копий нужно составить заново
+            await self.show(i)
+        self.select(3, "Часовой пояс дат копий", zones, backup_zone(), zone)
         self.act(1, "Сохранить сейчас", cmd_c_backup, style=discord.ButtonStyle.success)
         if self.versions:
             async def restore(i, v):
