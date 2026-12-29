@@ -41,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "22.0002-alpha"
+BOT_VERSION = "22.0003-alpha"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -850,7 +850,6 @@ class CommunityBot(discord.Client):
         self.tree.add_command(ann)
         self.tree.add_command(rg)
         self.tree.add_command(fz)
-        self.tree.add_command(cg)
         self.tree.add_command(au)
         self.tree.add_command(fn)
         self.tree.add_command(fm)
@@ -860,7 +859,7 @@ class CommunityBot(discord.Client):
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
         log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
-                 ", ".join(c.name for c in fz.commands), ", ".join(c.name for c in cg.commands),
+                 ", ".join(c.name for c in fz.commands), "панель",
                  ", ".join(c.name for c in au.commands), ", ".join(c.name for c in fn.commands), "панель", ", ".join(c.name for c in fm.commands))
         for line in help_integrity():   # справка должна знать обо всех командах
             log.warning("Справка /help: %s", line)
@@ -1751,7 +1750,7 @@ def is_manager(member: discord.Member) -> bool:
 
 
 def can_manage_rosters(member: discord.Member, cfg: dict, creator: bool = True) -> bool:
-    """Создание/удаление/оформление списков и выдача доступа. При заморозке — только по списку /roster manage_access."""
+    """Создание/удаление/оформление списков и выдача доступа. При заморозке — только по списку из /roster manage → «Доступ»."""
     if privileged(member, cfg, creator):
         return True
     if frozen(cfg):
@@ -1844,7 +1843,7 @@ async def refresh_roster(guild: discord.Guild, cfg: dict, key: str) -> str:
     except discord.NotFound:
         r["message_id"] = None
         bot.store.save()
-        return "⚠️ Опубликованное сообщение не найдено (удалено). Опубликуйте список заново: `/roster publish`."
+        return "⚠️ Опубликованное сообщение не найдено (удалено). Опубликуйте список заново в `/roster manage`."
     except discord.HTTPException as e:
         return f"⚠️ Не удалось обновить сообщение: {e}"
 
@@ -1883,7 +1882,7 @@ def manager_only(i: discord.Interaction) -> Optional[str]:
         return None
     if frozen(cfg):
         return ("🔒 Включён режим заморозки: создавать, оформлять и удалять списки и выдавать к ним доступ могут "
-                f"только те, кому это разрешено командой `/roster manage_access` (и {exempt_who(cfg)}).")
+                f"только те, кому это разрешено в `/roster manage` → «Доступ» (и {exempt_who(cfg)}).")
     return "🚫 Это действие доступно только администраторам и участникам с правом «Управление сервером»."
 
 
@@ -1974,12 +1973,10 @@ async def cmd_r_create(i: discord.Interaction, name: app_commands.Range[str, 1, 
     await audit(i.guild, cfg, i.user.id, "roster", f"Создан список «{name.strip()}»",
                 is_creator(i.user) and not can_manage_rosters(i.user, cfg, creator=False))
     await say(i, 
-        f"✅ Список **{name.strip()}** создан.\nДальше: `/roster section_add` (секции), `/roster add` (участники), "
-        "`/roster access` (кто может вносить и публиковать), `/roster publish` (отправить в канал).", ephemeral=True)
+        f"✅ Список **{name.strip()}** создан.\nДальше: `/roster manage` (секции, доступ, публикация), `/roster add` (участники), "
+        "`/roster list` покажет все списки.", ephemeral=True)
 
 
-@rg.command(name="delete", description="Удалить список вместе с опубликованным сообщением (для администраторов)")
-@app_commands.autocomplete(roster=roster_ac)
 async def cmd_r_delete(i: discord.Interaction, roster: str):
     if (err := manager_only(i)):
         return await say(i, err, ephemeral=True)
@@ -2021,29 +2018,6 @@ async def cmd_r_list(i: discord.Interaction):
                                   allowed_mentions=discord.AllowedMentions.none())
 
 
-@rg.command(name="info", description="Подробности списка: секции, канал, кто имеет доступ")
-@app_commands.autocomplete(roster=roster_ac)
-async def cmd_r_info(i: discord.Interaction, roster: str):
-    cfg = bot.store.cfg(i.guild_id)
-    key, r = get_roster(cfg, roster)
-    if not r:
-        return await say(i, "❌ Список не найден.", ephemeral=True)
-    if not roster_can_view(i.user, cfg, r):
-        return await say(i, "🚫 У вас нет доступа к этому списку.", ephemeral=True)
-    e = discord.Embed(title=f"📚 {r['name']}", colour=discord.Colour.blurple())
-    secs = "\n".join(f"• {x['title']} — {len(x['entries'])} чел." for x in r["sections"]) or "нет секций"
-    e.add_field(name="Секции", value=secs[:1024], inline=False)
-    e.add_field(name="Публикация",
-                value=(f"[Сообщение]({roster_link(i.guild_id, r)}) в <#{r['channel_id']}>" if r["message_id"]
-                       else "не опубликован"), inline=False)
-    for a, label in ROSTER_ACTIONS.items():
-        e.add_field(name=f"🔐 {label}", value=format_access(r["access"][a])[:1024], inline=False)
-    e.set_footer(text="Управляющие (Администратор / Управление сервером) имеют доступ ко всему.")
-    await say(i, embed=e, ephemeral=True)
-
-
-@rg.command(name="preview", description="Показать, как выглядит список (только вам)")
-@app_commands.autocomplete(roster=roster_ac)
 async def cmd_r_preview(i: discord.Interaction, roster: str):
     cfg = bot.store.cfg(i.guild_id)
     _, r = get_roster(cfg, roster)
@@ -2094,8 +2068,6 @@ class RosterStyleModal(discord.ui.Modal, title="Оформление списк�
         await follow(i, f"✅ Оформление сохранено.\n{status}".strip(), ephemeral=True)
 
 
-@rg.command(name="style", description="Оформление: заголовок, текст над/под списком, цвет, подпись")
-@app_commands.autocomplete(roster=roster_ac)
 async def cmd_r_style(i: discord.Interaction, roster: str):
     if (err := manager_only(i)):
         return await say(i, err, ephemeral=True)
@@ -2105,63 +2077,6 @@ async def cmd_r_style(i: discord.Interaction, roster: str):
     await i.response.send_modal(RosterStyleModal(key, r))
 
 
-@rg.command(name="access", description="Доступ к списку: кто может вносить данные и публиковать (для администраторов)")
-@app_commands.describe(roster="Список", action="Действие", target="Пользователь или роль",
-                       enabled="Да — выдать доступ, нет — забрать")
-@app_commands.choices(action=[app_commands.Choice(name=l, value=a) for a, l in ROSTER_ACTIONS.items()])
-@app_commands.autocomplete(roster=roster_ac)
-async def cmd_r_access(i: discord.Interaction, roster: str, action: app_commands.Choice[str],
-                       target: Union[discord.Member, discord.Role], enabled: bool = True):
-    if (err := manager_only(i)):
-        return await say(i, err, ephemeral=True)
-    cfg = bot.store.cfg(i.guild_id)
-    key, r = get_roster(cfg, roster)
-    if not r:
-        return await say(i, "❌ Список не найден.", ephemeral=True)
-    acc = r["access"][action.value]
-    lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
-    if enabled and target.id not in lst:
-        lst.append(target.id)
-    if not enabled and target.id in lst:
-        lst.remove(target.id)
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "access",
-                f"[{r['name']}] {action.name}: {target.mention} — {'доступ выдан' if enabled else 'доступ убран'}",
-                is_creator(i.user) and not can_manage_rosters(i.user, cfg, creator=False))
-    await say(i, 
-        f"✅ **{r['name']}** · {action.name}\n{target.mention}: {'доступ выдан' if enabled else 'доступ убран'}\n"
-        f"Сейчас имеют доступ: {format_access(acc)}", ephemeral=True,
-        allowed_mentions=discord.AllowedMentions.none())
-
-
-@rg.command(name="manage_access", description="Кто может создавать, оформлять и удалять списки при заморозке")
-@app_commands.describe(target="Пользователь или роль", enabled="Да — выдать доступ, нет — забрать")
-async def cmd_r_manage_access(i: discord.Interaction, target: Union[discord.Member, discord.Role],
-                              enabled: bool = True):
-    if (err := manager_only(i)):
-        return await say(i, err, ephemeral=True)
-    cfg = bot.store.cfg(i.guild_id)
-    acc = cfg["freeze"]["roster_manage"]
-    lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
-    if enabled and target.id not in lst:
-        lst.append(target.id)
-    if not enabled and target.id in lst:
-        lst.remove(target.id)
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "access",
-                f"Управление списками составов при заморозке: {target.mention} — "
-                f"{'доступ выдан' if enabled else 'доступ убран'}",
-                is_creator(i.user) and not can_manage_rosters(i.user, cfg, creator=False))
-    await say(i, 
-        f"✅ {target.mention}: {'доступ выдан' if enabled else 'доступ убран'}.\n"
-        f"Управление списками при заморозке: {format_explicit(acc)}\n"
-        "ℹ️ В обычном режиме это право есть у администраторов и «Управление сервером», список нужен только на время "
-        "заморозки.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-
-
-@rg.command(name="section_add", description="Добавить секцию (например «Руководство», «Ответственные 8-7»)")
-@app_commands.describe(title="Название секции", place="Место среди секций (номер), по умолчанию — в конец")
-@app_commands.autocomplete(roster=roster_ac)
 async def cmd_r_section_add(i: discord.Interaction, roster: str, title: app_commands.Range[str, 1, 100],
                             place: Optional[app_commands.Range[int, 1, 15]] = None):
     def m(r):
@@ -2179,8 +2094,6 @@ async def cmd_r_section_add(i: discord.Interaction, roster: str, title: app_comm
     await roster_flow(i, roster, "edit", m)
 
 
-@rg.command(name="section_rename", description="Переименовать секцию")
-@app_commands.autocomplete(roster=roster_ac, section=section_ac)
 async def cmd_r_section_rename(i: discord.Interaction, roster: str, section: str,
                                new_title: app_commands.Range[str, 1, 100]):
     def m(r):
@@ -2195,9 +2108,6 @@ async def cmd_r_section_rename(i: discord.Interaction, roster: str, section: str
     await roster_flow(i, roster, "edit", m)
 
 
-@rg.command(name="section_remove", description="Удалить секцию")
-@app_commands.describe(force="Удалить, даже если в секции есть участники")
-@app_commands.autocomplete(roster=roster_ac, section=section_ac)
 async def cmd_r_section_remove(i: discord.Interaction, roster: str, section: str, force: bool = False):
     def m(r):
         sec = find_section(r, section)
@@ -2224,7 +2134,7 @@ async def cmd_r_add(i: discord.Interaction, roster: str, section: str, user: dis
     def m(r):
         sec = find_section(r, section)
         if not sec:
-            raise RosterError("Секция не найдена. Сначала создайте её: `/roster section_add`, "
+            raise RosterError("Секция не найдена. Сначала создайте её в `/roster manage`, "
                               "затем выберите секцию из подсказок.")
         exist_sec, _ = find_entry(r, user.id)
         if exist_sec:
@@ -2283,10 +2193,6 @@ async def cmd_r_remove(i: discord.Interaction, roster: str, user: discord.Member
     await roster_flow(i, roster, "edit", m)
 
 
-@rg.command(name="publish", description="Отправить список в канал (дальше он обновляется автоматически)")
-@app_commands.describe(channel="Канал (если не указан — тот, куда список публиковался ранее)",
-                       resend="Отправить новое сообщение вместо обновления существующего")
-@app_commands.autocomplete(roster=roster_ac)
 async def cmd_r_publish(i: discord.Interaction, roster: str, channel: Optional[discord.TextChannel] = None,
                         resend: bool = False):
     cfg = bot.store.cfg(i.guild_id)
@@ -2311,8 +2217,6 @@ async def cmd_r_publish(i: discord.Interaction, roster: str, channel: Optional[d
         await follow(i, f"❌ Не удалось отправить: {e}", ephemeral=True)
 
 
-@rg.command(name="unpublish", description="Убрать опубликованное сообщение списка (сам список сохраняется)")
-@app_commands.autocomplete(roster=roster_ac)
 async def cmd_r_unpublish(i: discord.Interaction, roster: str):
     cfg = bot.store.cfg(i.guild_id)
     key, r = get_roster(cfg, roster)
@@ -2334,12 +2238,12 @@ async def cmd_r_unpublish(i: discord.Interaction, roster: str):
     bot.store.save()
     await audit(i.guild, cfg, i.user.id, "publish", f"[{r['name']}] Сообщение списка убрано из канала",
                 is_creator(i.user) and not roster_access_ok(i.user, cfg, r, "publish", creator=False))
-    await follow(i, "✅ Сообщение убрано. Список сохранён, опубликовать снова: `/roster publish`.", ephemeral=True)
+    await follow(i, "✅ Сообщение убрано. Список сохранён, опубликовать снова: `/roster manage`.", ephemeral=True)
 
 
 # ───────────────────────────── режим заморозки (/freeze) ─────────────────────────────
 # При заморозке НИКТО (включая администраторов) не может вносить изменения, кроме тех, кому доступ выдан отдельно:
-# /ann settings (доступы), /roster access, /roster manage_access. Создатель бота (и его команда) и владелец сервера
+# /ann settings (доступы), /roster manage (доступ). Создатель бота (и его команда) и владелец сервера
 # (пока включён иммунитет) заморозкой не ограничиваются. Включить заморозку может любой администратор,
 # выключить — создатель, владелец (с иммунитетом) и «контролёры». Заморозку можно включить на срок.
 fz = app_commands.Group(name="freeze", description="Режим заморозки: запрет изменений для всех, кроме исключений",
@@ -2629,19 +2533,6 @@ async def _presence_wait():
 
 
 # ───────────────────────────── команды создателя (/creator) ─────────────────────────────
-class CreatorGroup(app_commands.Group):
-    """Только для создателя бота (и его команды, если режим команды включён). Видны всем, выполняются только им."""
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if is_creator(interaction.user):
-            return True
-        await say(interaction, 
-            "🚫 Эти команды доступны только создателю бота" + (" и его команде" if team_mode_on() and bot.team_ids else "")
-            + ".", ephemeral=True)
-        return False
-
-
-cg = CreatorGroup(name="creator", description="Команды создателя бота", guild_only=True)
 
 
 def target_guild(i: discord.Interaction, server_id: Optional[str]) -> Optional[discord.Guild]:
@@ -2650,10 +2541,6 @@ def target_guild(i: discord.Interaction, server_id: Optional[str]) -> Optional[d
     return bot.get_guild(int(server_id)) if server_id.strip().isdigit() else None
 
 
-@cg.command(name="owner_immunity", description="Включить или выключить иммунитет владельца сервера к ограничениям")
-@app_commands.describe(enabled="Да — владелец сервера не ограничен ничем (по умолчанию); нет — он как обычный участник",
-                       server_id="Сервер из списка (по умолчанию — текущий)")
-@app_commands.autocomplete(server_id=server_ac)
 async def cmd_c_immunity(i: discord.Interaction, enabled: bool, server_id: Optional[str] = None):
     guild = target_guild(i, server_id)
     if guild is None:
@@ -2675,8 +2562,6 @@ async def cmd_c_immunity(i: discord.Interaction, enabled: bool, server_id: Optio
     await say(i, text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
-@cg.command(name="team_mode", description="Распространять ли безграничные права создателя на всю команду разработчиков")
-@app_commands.describe(enabled="Да — вся команда как создатель (по умолчанию); нет — только основной создатель")
 async def cmd_c_team(i: discord.Interaction, enabled: bool):
     if not is_primary(i.user):
         return await say(i, "🚫 Переключать режим команды может только основной создатель бота "
@@ -2695,7 +2580,6 @@ async def cmd_c_team(i: discord.Interaction, enabled: bool):
         ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
-@cg.command(name="servers", description="Все серверы бота: заморозка, иммунитет владельца, участники")
 async def cmd_c_servers(i: discord.Interaction):
     lines = []
     for g in sorted(bot.guilds, key=lambda x: x.name.lower()):
@@ -2716,15 +2600,11 @@ async def cmd_c_servers(i: discord.Interaction):
         total += len(ln) + 2
     e = discord.Embed(title=f"🌐 Серверы бота: {len(lines)}", description="\n\n".join(out) or "нет серверов",
                       colour=discord.Colour.blurple())
-    note = ("\n\nУдалённые действия (параметр `server_id`): `/creator unfreeze`, `/creator owner_immunity`, "
-            "`/audit recent`.")
+    note = ("\n\nДействия с другим сервером: `/creator` → «Серверы», а журнал — `/audit recent`.")
     e.description = e.description[:4096 - len(note) - 200] + note
     await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
-@cg.command(name="unfreeze", description="Принудительно выключить заморозку на любом сервере")
-@app_commands.describe(server_id="Сервер из списка (по умолчанию — текущий)")
-@app_commands.autocomplete(server_id=frozen_server_ac)
 async def cmd_c_unfreeze(i: discord.Interaction, server_id: Optional[str] = None):
     guild = target_guild(i, server_id)
     if guild is None:
@@ -2789,9 +2669,6 @@ def channel_problems(guild: discord.Guild, cfg: dict) -> tuple:
     return checked, out
 
 
-@cg.command(name="health", description="Проверить, хватает ли боту прав в настроенных каналах")
-@app_commands.describe(server_id="Сервер из списка (по умолчанию — все)")
-@app_commands.autocomplete(server_id=server_ac)
 async def cmd_c_health(i: discord.Interaction, server_id: Optional[str] = None):
     if server_id:
         guild = target_guild(i, server_id)
@@ -2823,11 +2700,6 @@ async def cmd_c_health(i: discord.Interaction, server_id: Optional[str] = None):
 PRES_STATUS_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in PRESENCE_STATUSES.items()]
 
 
-@cg.command(name="presence_set", description="Задать статус бота (Rich Presence): тип активности и текст")
-@app_commands.describe(type="Тип активности", text="Текст. Переменные: см. /creator presence_vars",
-                       status="Статус (в сети, неактивен…)", url="Ссылка Twitch/YouTube — только для типа «Стримит»")
-@app_commands.choices(type=[app_commands.Choice(name=n, value=k) for k, n in PRESENCE_TYPES.items()],
-                      status=PRES_STATUS_CHOICES)
 async def cmd_c_presence_set(i: discord.Interaction, type: app_commands.Choice[str],
                              text: app_commands.Range[str, 1, 128], status: Optional[app_commands.Choice[str]] = None,
                              url: Optional[str] = None):
@@ -2847,7 +2719,6 @@ async def cmd_c_presence_set(i: discord.Interaction, type: app_commands.Choice[s
     await say(i, f"✅ Статус обновлён: **{PRESENCE_TYPES[type.value]}** {text}", ephemeral=True)
 
 
-@cg.command(name="presence_add", description="Добавить ещё один текст в чередование статуса")
 async def cmd_c_presence_add(i: discord.Interaction, text: app_commands.Range[str, 1, 128]):
     p = get_presence()
     if len(p["texts"]) >= 10:
@@ -2863,9 +2734,6 @@ async def presence_text_ac(i: discord.Interaction, current: str) -> list[app_com
             for n, t in enumerate(get_presence()["texts"], 1) if q in t.lower() or q == str(n)][:25]
 
 
-@cg.command(name="presence_remove", description="Удалить один текст из чередования, не очищая остальные")
-@app_commands.describe(index="Номер текста (подсказки покажут тексты)")
-@app_commands.autocomplete(index=presence_text_ac)
 async def cmd_c_presence_remove(i: discord.Interaction, index: app_commands.Range[int, 1, 10]):
     p = get_presence()
     if index > len(p["texts"]):
@@ -2878,7 +2746,6 @@ async def cmd_c_presence_remove(i: discord.Interaction, index: app_commands.Rang
                                   ephemeral=True)
 
 
-@cg.command(name="presence_clear", description="Убрать все тексты активности (статус «в сети» останется)")
 async def cmd_c_presence_clear(i: discord.Interaction):
     p = get_presence()
     p["texts"] = []
@@ -2887,8 +2754,6 @@ async def cmd_c_presence_clear(i: discord.Interaction):
     await say(i, "✅ Активность убрана.", ephemeral=True)
 
 
-@cg.command(name="presence_status", description="Сменить только статус (в сети / неактивен / не беспокоить / невидимка)")
-@app_commands.choices(status=PRES_STATUS_CHOICES)
 async def cmd_c_presence_state(i: discord.Interaction, status: app_commands.Choice[str]):
     p = get_presence()
     p["status"] = status.value
@@ -2897,14 +2762,12 @@ async def cmd_c_presence_state(i: discord.Interaction, status: app_commands.Choi
     await say(i, f"✅ Статус: **{status.name}**.", ephemeral=True)
 
 
-@cg.command(name="presence_interval", description="Как часто менять тексты статуса (секунды)")
 async def cmd_c_presence_interval(i: discord.Interaction, seconds: app_commands.Range[int, 30, 3600]):
     get_presence()["interval"] = seconds
     bot.store.save()
     await say(i, f"✅ Тексты меняются каждые {seconds} с.", ephemeral=True)
 
 
-@cg.command(name="presence_show", description="Показать текущие настройки статуса бота")
 async def cmd_c_presence_show(i: discord.Interaction):
     p = get_presence()
     texts = "\n".join(f"{n}. {t}" for n, t in enumerate(p["texts"], 1)) or "—"
@@ -2915,14 +2778,12 @@ async def cmd_c_presence_show(i: discord.Interaction):
         + (f"\n**Ссылка:** {p['url']}" if p["url"] else ""), ephemeral=True)
 
 
-@cg.command(name="presence_vars", description="Список переменных для текста статуса и их текущие значения")
 async def cmd_c_presence_vars(i: discord.Interaction):
     v = presence_vars()
     rows = [f"`{{{k}}}` — {PRESENCE_VARS_DOC[k]}\n　сейчас: **{v[k]}**" for k in PRESENCE_VARS_DOC]
     await say(i, "\n".join(rows)[:2000], ephemeral=True)
 
 
-@cg.command(name="info", description="Сведения о боте: версия, серверы, задержка, создатель и команда")
 async def cmd_c_info(i: discord.Interaction):
     up = int(time.time() - bot.started_at)
     d, rem = divmod(up, 86400)
@@ -6325,7 +6186,6 @@ async def send_welcome(guild: discord.Guild):
         log.warning("Не удалось отправить приветствие на «%s»: %s", guild.name, ex)
 
 
-@cg.command(name="welcome", description="Посмотреть приветствие, которое бот пишет на новом сервере")
 async def cmd_c_welcome(i: discord.Interaction):
     await say(i, view=boxed(welcome_embed(i.guild), [WelcomeHelpButton()]), ephemeral=True,
               allowed_mentions=discord.AllowedMentions.none())
@@ -6496,7 +6356,6 @@ async def cmd_dashboard(i: discord.Interaction):
     await say(i, embed=embed, view=view, ephemeral=True)
 
 
-@cg.command(name="backup", description="Сохранить копию данных на GitHub сейчас")
 async def cmd_c_backup(i: discord.Interaction):
     if not backup_enabled():
         return await say(i, "ℹ️ Копии не настроены: задайте на хостинге `GITHUB_TOKEN` и `GITHUB_BACKUP_REPO`.",
@@ -7252,9 +7111,6 @@ class RestoreView(discord.ui.View):
         await redraw(i, content="ℹ️ Отменено, данные не менялись.", view=None)
 
 
-@cg.command(name="restore", description="Вернуть данные бота из копии на GitHub (все серверы)")
-@app_commands.describe(version="Дата копии из списка")
-@app_commands.autocomplete(version=version_ac)
 async def cmd_c_restore(i: discord.Interaction, version: str):
     if not backup_enabled():
         return await say(i, "ℹ️ Копии не настроены.", ephemeral=True)
@@ -7380,6 +7236,405 @@ async def cmd_tax_live(i: discord.Interaction):
     await follow(i, "✅ Карточка опубликована. Прежняя, если была, больше не обновляется.", ephemeral=True)
 
 
+# ───────────────────────────── панель списка составов (/roster manage) ─────────────────────────────
+class PanelBase(discord.ui.View):
+    """Общее для панелей: только для открывшего, кнопки и перерисовка самой панели."""
+    def __init__(self, user_id: int):
+        super().__init__(timeout=900)
+        self.user_id = user_id
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        return i.user.id == self.user_id
+
+    def button(self, row: int, label: str, action, style=discord.ButtonStyle.secondary):
+        b = discord.ui.Button(row=row, label=label, style=style)
+
+        async def cb(i):
+            await action(i)
+        b.callback = cb
+        self.add_item(b)
+
+    def select(self, row: int, text: str, options: list, current, action):
+        sel = discord.ui.Select(row=row, placeholder=text, options=[
+            discord.SelectOption(label=n[:100], value=str(v), default=str(v) == str(current)) for v, n in options[:25]])
+
+        async def cb(i):
+            await action(i, sel.values[0])
+        sel.callback = cb
+        self.add_item(sel)
+
+
+class RosterPanel(PanelBase):
+    def __init__(self, cfg: dict, user_id: int, key: str, mode: str = "main", section: Optional[str] = None,
+                 access: str = "edit"):
+        super().__init__(user_id)
+        self.key, self.mode, self.section, self.access = key, mode, section, access
+        r = cfg["rosters"][key]
+        getattr(self, f"mode_{mode}")(cfg, r)
+
+    async def show(self, i: discord.Interaction, **change):
+        cfg = bot.store.cfg(i.guild_id)
+        r = cfg["rosters"].get(self.key)
+        state = {"mode": self.mode, "section": self.section, "access": self.access, **change}
+        if not r:
+            kwargs = {"embed": card("ℹ️ Список удалён.", i.guild_id), "view": None}
+        else:
+            kwargs = {"embed": roster_panel_embed(i.guild_id, cfg, r),
+                      "view": RosterPanel(cfg, self.user_id, self.key, **state)}
+        try:
+            if i.response.is_done():          # действие уже ответило отдельным сообщением
+                await i.followup.edit_message(i.message.id, **kwargs)
+            else:
+                await i.response.edit_message(**kwargs)
+        except discord.HTTPException:
+            pass
+
+    def mode_main(self, cfg, r):
+        if r["sections"]:
+            async def chosen(i, v):
+                await self.show(i, section=v)
+            self.select(0, "Секция для переименования или удаления",
+                        [(x["id"], f"{x['title']} · {len(x['entries'])} чел.") for x in r["sections"]],
+                        self.section, chosen)
+
+        async def add_section(i):
+            await i.response.send_modal(SectionModal(self, None))
+
+        async def rename(i):
+            if not self.section:
+                return await say(i, "ℹ️ Сначала выберите секцию в списке.", ephemeral=True)
+            await i.response.send_modal(SectionModal(self, self.section))
+
+        async def remove(i):
+            sec = find_section(bot.store.cfg(i.guild_id)["rosters"].get(self.key, {"sections": []}), self.section)
+            if not sec:
+                return await say(i, "ℹ️ Сначала выберите секцию в списке.", ephemeral=True)
+
+            async def do() -> str:
+                c = bot.store.cfg(i.guild_id)
+                roster = c["rosters"].get(self.key)
+                if not roster or not roster_access_ok(i.user, c, roster, "edit"):
+                    return "🚫 Нет доступа или список уже удалён."
+                await cmd_r_section_remove(i, self.key, sec["id"], True)
+                return "Готово."
+            if sec["entries"]:
+                return await say(i, f"Удалить секцию «{sec['title']}» вместе с записями ({len(sec['entries'])})?",
+                                 view=SectionConfirm(self, sec["id"]), ephemeral=True)
+            await cmd_r_section_remove(i, self.key, sec["id"], False)
+            await self.show(i, section=None)
+        self.button(1, "Добавить секцию", add_section, discord.ButtonStyle.success)
+        self.button(1, "Переименовать", rename)
+        self.button(1, "Удалить секцию", remove, discord.ButtonStyle.danger)
+
+        async def preview(i):
+            await cmd_r_preview(i, self.key)
+
+        async def publish(i):
+            await self.show(i, mode="publish")
+
+        async def style(i):
+            await cmd_r_style(i, self.key)
+
+        async def access(i):
+            if (err := manager_only(i)):
+                return await say(i, err, ephemeral=True)
+            await self.show(i, mode="access")
+
+        async def delete(i):
+            await cmd_r_delete(i, self.key)
+        self.button(2, "Предпросмотр", preview, discord.ButtonStyle.primary)
+        self.button(2, "Публикация", publish, discord.ButtonStyle.primary)
+        self.button(2, "Оформление", style)
+        self.button(2, "Доступ", access)
+        self.button(3, "Удалить список", delete, discord.ButtonStyle.danger)
+
+    def mode_publish(self, cfg, r):
+        sel = discord.ui.ChannelSelect(row=0, placeholder="Опубликовать в канале…",
+                                       channel_types=[discord.ChannelType.text])
+
+        async def cb(i):
+            channel = i.guild.get_channel(sel.values[0].id)
+            await cmd_r_publish(i, self.key, channel, False)
+            await self.show(i)
+        sel.callback = cb
+        self.add_item(sel)
+        if r["message_id"]:
+            async def resend(i):
+                await cmd_r_publish(i, self.key, None, True)
+                await self.show(i)
+
+            async def unpublish(i):
+                await cmd_r_unpublish(i, self.key)
+                await self.show(i)
+            self.button(1, "Отправить заново", resend)
+            self.button(1, "Убрать из канала", unpublish, discord.ButtonStyle.danger)
+        self.back(2)
+
+    def back(self, row: int):
+        async def go(i):
+            await self.show(i, mode="main")
+        self.button(row, "← Назад", go)
+
+    def mode_access(self, cfg, r):
+        options = [(a, label) for a, label in ROSTER_ACTIONS.items()] + [
+            ("manage", "Управление списками при заморозке (все списки)")]
+        action = self.access
+        acc = cfg["freeze"]["roster_manage"] if action == "manage" else r["access"][action]
+
+        async def chosen(i, v):
+            await self.show(i, access=v)
+        self.select(0, "Действие", options, action, chosen)
+
+        def guild_role(x):
+            return discord.SelectDefaultValue(id=x, type=discord.SelectDefaultValueType.role)
+
+        def guild_user(x):
+            return discord.SelectDefaultValue(id=x, type=discord.SelectDefaultValueType.user)
+        for row, key, cls, make, text in ((1, "roles", discord.ui.RoleSelect, guild_role, "Роли с доступом"),
+                                          (2, "users", discord.ui.UserSelect, guild_user, "Участники с доступом")):
+            sel = cls(row=row, placeholder=text, min_values=0, max_values=25, disabled=len(acc[key]) > 25,
+                      default_values=[make(x) for x in acc[key][:25]])
+
+            async def cb(i, sel=sel, key=key):
+                if (err := manager_only(i)):
+                    return await say(i, err, ephemeral=True)
+                c = bot.store.cfg(i.guild_id)
+                roster = c["rosters"].get(self.key)
+                if not roster:
+                    return await self.show(i)
+                target = c["freeze"]["roster_manage"] if action == "manage" else roster["access"][action]
+                target[key] = [x.id for x in sel.values]
+                bot.store.save()
+                await self.show(i)
+                await audit(i.guild, c, i.user.id, "access",
+                            f"[{roster['name']}] доступ «{dict(options)[action]}» изменён: {format_access(target)}",
+                            is_creator(i.user) and not can_manage_rosters(i.user, c, creator=False))
+            sel.callback = cb
+            self.add_item(sel)
+        self.back(3)
+
+
+class SectionConfirm(PanelBase):
+    def __init__(self, panel: RosterPanel, section: str):
+        super().__init__(panel.user_id)
+        self.used = False
+
+        async def yes(i):
+            if self.used:
+                return await i.response.defer()
+            self.used = True
+            await cmd_r_section_remove(i, panel.key, section, True)      # права проверяются внутри
+        self.button(0, "Да, удалить", yes, discord.ButtonStyle.danger)
+
+
+class SectionModal(discord.ui.Modal):
+    def __init__(self, panel: RosterPanel, section: Optional[str]):
+        super().__init__(title="Переименовать секцию" if section else "Новая секция")
+        self.panel, self.section = panel, section
+        self.name = discord.ui.TextInput(label="Название", max_length=100)
+        self.add_item(self.name)
+
+    async def on_submit(self, i: discord.Interaction):
+        if not self.name.value.strip():
+            return await say(i, "❌ Название не может быть пустым.", ephemeral=True)
+        if self.section:
+            await cmd_r_section_rename(i, self.panel.key, self.section, self.name.value)
+        else:
+            await cmd_r_section_add(i, self.panel.key, self.name.value, None)
+
+
+def roster_panel_embed(gid: int, cfg: dict, r: dict) -> discord.Embed:
+    secs = "\n".join(f"▸ {x['title']} — {len(x['entries'])} чел." for x in r["sections"]) or "Секций пока нет."
+    e = discord.Embed(title=f"📚 Список · {r['name']}"[:256], description=secs[:4096],
+                      colour=discord.Colour.from_rgb(88, 101, 242))
+    e.add_field(name="Публикация", inline=False, value=(f"[Сообщение]({roster_link(gid, r)}) в <#{r['channel_id']}>"
+                                                       if r["message_id"] else "не опубликован"))
+    for a, label in ROSTER_ACTIONS.items():
+        e.add_field(name=f"🔐 {label}", value=format_access(r["access"][a])[:1024], inline=False)
+    return e
+
+
+@rg.command(name="manage", description="Панель списка: секции, публикация, оформление, доступ, удаление")
+@app_commands.describe(roster="Список")
+@app_commands.autocomplete(roster=roster_ac)
+async def cmd_r_manage(i: discord.Interaction, roster: str):
+    cfg = bot.store.cfg(i.guild_id)
+    key, r = get_roster(cfg, roster)
+    if not r:
+        return await say(i, "❌ Список не найден. Выберите его из подсказок.", ephemeral=True)
+    if not (roster_can_view(i.user, cfg, r) or can_manage_rosters(i.user, cfg)):
+        return await say(i, "🚫 У вас нет доступа к этому списку.", ephemeral=True)
+    await say(i, embed=roster_panel_embed(i.guild_id, cfg, r), view=RosterPanel(cfg, i.user.id, key),
+              ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ───────────────────────────── панель создателя (/creator) ─────────────────────────────
+CREATOR_PAGES = {"main": "🤖 О боте и права", "presence": "🎮 Статус бота", "servers": "🌐 Серверы",
+                 "backup": "💾 Копии данных"}
+CREATOR_DENY = "🚫 Эта панель доступна только создателю бота и его команде (если режим команды включён)."
+
+
+def creator_embed(page: str, server: int) -> discord.Embed:
+    if page == "main":
+        cfg = bot.store.cfg(server)
+        rows = [("Версия", BOT_VERSION), ("Серверов", str(len(bot.guilds))),
+                ("Режим команды", "включён" if team_mode_on() else "выключен"),
+                ("Иммунитет владельца здесь", "включён" if cfg["owner_immunity"] else "выключен")]
+    elif page == "presence":
+        p = get_presence()
+        rows = [("Статус", PRESENCE_STATUSES[p["status"]]), ("Тип", PRESENCE_TYPES[p["type"]]),
+                ("Смена", f"каждые {p['interval']} с")] + [(f"Текст {n}", t) for n, t in enumerate(p["texts"], 1)]
+    elif page == "servers":
+        g = bot.get_guild(server)
+        cfg = bot.store.cfg(server)
+        rows = [("Выбран", g.name if g else str(server)), ("Заморозка", "включена" if frozen(cfg) else "выключена"),
+                ("Иммунитет владельца", "включён" if cfg["owner_immunity"] else "выключен")]
+    else:
+        rows = [("Копии", "настроены" if backup_enabled() else "не настроены"),
+                ("Последнее сохранение", f"<t:{backup_state['at']}:R>" if backup_state["at"] else "ещё не было")]
+        if backup_state["error"]:
+            rows.append(("Ошибка", backup_state["error"]))
+    return discord.Embed(title=f"🧭 Управление · {CREATOR_PAGES[page]}", colour=discord.Colour.from_rgb(88, 101, 242),
+                         description="\n".join(f"▸ **{n}:** {v}" for n, v in rows))
+
+
+class CreatorPanel(PanelBase):
+    def __init__(self, user_id: int, server: int, page: str = "main", versions: Optional[list] = None):
+        super().__init__(user_id)
+        self.server, self.page, self.versions = server, page, versions or []
+
+        async def go(i, v):
+            await self.show(i, page=v)
+        self.select(0, "Раздел", list(CREATOR_PAGES.items()), page, go)
+        getattr(self, f"page_{page}")()
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id == self.user_id and is_creator(i.user):
+            return True
+        await say(i, CREATOR_DENY, ephemeral=True)
+        return False
+
+    async def show(self, i: discord.Interaction, page: Optional[str] = None, server: Optional[int] = None):
+        page, server = page or self.page, server or self.server
+        versions = self.versions
+        if page == "backup" and backup_enabled() and not versions:
+            if not i.response.is_done():
+                await i.response.defer()
+            versions = await version_ac(i, "")
+        kwargs = {"embed": creator_embed(page, server),
+                  "view": CreatorPanel(self.user_id, server, page, versions)}
+        try:
+            if i.response.is_done():
+                await i.followup.edit_message(i.message.id, **kwargs)
+            else:
+                await i.response.edit_message(**kwargs)
+        except discord.HTTPException:
+            pass
+
+    def act(self, row: int, label: str, command, *args, style=discord.ButtonStyle.secondary, refresh: bool = True):
+        async def run(i):
+            await command(i, *args)
+            if refresh:
+                await self.show(i)
+        self.button(row, label, run, style)
+
+    def modal(self, row: int, label: str, make):
+        async def run(i):
+            await i.response.send_modal(make())
+        self.button(row, label, run, discord.ButtonStyle.primary)
+
+    def page_main(self):
+        cfg = bot.store.cfg(self.server)
+        self.act(1, "Подробнее о боте", cmd_c_info, refresh=False)
+        self.act(1, "Приветствие", cmd_c_welcome, refresh=False)
+        self.act(2, f"Режим команды: {'выключить' if team_mode_on() else 'включить'}", cmd_c_team, not team_mode_on())
+        self.act(2, f"Иммунитет владельца: {'выключить' if cfg['owner_immunity'] else 'включить'}",
+                 cmd_c_immunity, not cfg["owner_immunity"], str(self.server))
+
+    def page_presence(self):
+        p = get_presence()
+
+        async def status(i, v):
+            await cmd_c_presence_state(i, app_commands.Choice(name=PRESENCE_STATUSES[v], value=v))
+            await self.show(i)
+        self.select(1, "Статус", list(PRESENCE_STATUSES.items()), p["status"], status)
+        if p["texts"]:
+            async def remove(i, v):
+                await cmd_c_presence_remove(i, int(v))
+                await self.show(i)
+            self.select(2, "Удалить один текст…", [(n, f"{n}. {t}") for n, t in enumerate(p["texts"], 1)], None, remove)
+        waits = sorted({30, 60, 120, 300, 900, 3600, p["interval"]})
+
+        async def interval(i, v):
+            await cmd_c_presence_interval(i, int(v))
+            await self.show(i)
+        self.select(3, "Интервал", [(x, f"менять каждые {x} с") for x in waits], p["interval"], interval)
+        self.modal(4, "Задать заново", lambda: PresenceModal(self, replace=True))
+        self.modal(4, "Добавить текст", lambda: PresenceModal(self, replace=False))
+        self.act(4, "Переменные", cmd_c_presence_vars, refresh=False)
+        self.act(4, "Убрать всё", cmd_c_presence_clear, style=discord.ButtonStyle.danger)
+
+    def page_servers(self):
+        guilds = sorted(bot.guilds, key=lambda g: (g.id != self.server, g.name.lower()))[:25]
+
+        async def chosen(i, v):
+            await self.show(i, server=int(v))
+        if guilds:
+            self.select(1, "Сервер", [(g.id, f"{g.name} ({g.id})") for g in guilds], self.server, chosen)
+        sid = str(self.server)
+        self.act(2, "Все серверы", cmd_c_servers, refresh=False)
+        self.act(2, "Проверить права здесь", cmd_c_health, sid, refresh=False)
+        self.act(2, "Проверить везде", cmd_c_health, None, refresh=False)
+        immunity = bot.store.cfg(self.server)["owner_immunity"]
+        self.act(3, f"Иммунитет: {'выключить' if immunity else 'включить'}", cmd_c_immunity, not immunity, sid)
+        self.act(3, "Снять заморозку", cmd_c_unfreeze, sid, style=discord.ButtonStyle.danger)
+
+    def page_backup(self):
+        self.act(1, "Сохранить сейчас", cmd_c_backup, style=discord.ButtonStyle.success)
+        if self.versions:
+            async def restore(i, v):
+                await cmd_c_restore(i, v)          # спросит подтверждение
+            self.select(2, "Восстановить из копии…", [(c.value, c.name) for c in self.versions], None, restore)
+
+
+class PresenceModal(discord.ui.Modal):
+    def __init__(self, panel: CreatorPanel, replace: bool):
+        super().__init__(title="Статус бота" if replace else "Ещё один текст")
+        self.panel, self.replace = panel, replace
+        ui = discord.ui
+        self.text = ui.Label(text="Текст (можно переменные)", component=ui.TextInput(max_length=128))
+        self.add_item(self.text)
+        if replace:
+            p = get_presence()
+            self.kind = ui.Label(text="Тип активности", component=ui.Select(options=[
+                discord.SelectOption(label=n, value=k, default=k == p["type"]) for k, n in PRESENCE_TYPES.items()]))
+            self.url = ui.Label(text="Ссылка для «Стримит»", component=ui.TextInput(required=False, max_length=200))
+            self.add_item(self.kind)
+            self.add_item(self.url)
+
+    async def on_submit(self, i: discord.Interaction):
+        if not is_creator(i.user):
+            return await say(i, CREATOR_DENY, ephemeral=True)
+        text = self.text.component.value.strip()
+        if not text:
+            return await say(i, "❌ Текст не может быть пустым.", ephemeral=True)
+        if self.replace:
+            kind = self.kind.component.values[0]
+            await cmd_c_presence_set(i, app_commands.Choice(name=PRESENCE_TYPES[kind], value=kind), text, None,
+                                     self.url.component.value.strip() or None)
+        else:
+            await cmd_c_presence_add(i, text)
+
+
+@bot.tree.command(name="creator", description="Панель создателя бота: статус, серверы, права, копии")
+@app_commands.guild_only()
+async def cmd_creator(i: discord.Interaction):
+    if not is_creator(i.user):
+        return await say(i, CREATOR_DENY, ephemeral=True)
+    await say(i, embed=creator_embed("main", i.guild_id), view=CreatorPanel(i.user.id, i.guild_id), ephemeral=True,
+              allowed_mentions=discord.AllowedMentions.none())
+
+
 # ───────────────────────────── справка (/help) ─────────────────────────────
 # Названия, описания и параметры команд берутся прямо из зарегистрированных команд, поэтому справка не устаревает.
 # Здесь хранятся только категории, назначение, примеры и «кто может». При запуске бот предупреждает в логе,
@@ -7412,8 +7667,8 @@ HELP_WHO = {   # ключ: (кому доступно словами, прове
     "manager_read": ("управляющим, владельцу и создателю (работает и при заморозке)", lambda u, c: _ANN(u, c, "status")),
     "send_collect": ("тем, кому выдан доступ «Досрочная отправка сбора» (и администраторам)", lambda u, c: has_access(u, c, "send_collect")),
     "send_announce": ("тем, кому выдан доступ «Досрочная отправка объявления» (и администраторам)", lambda u, c: has_access(u, c, "send_announce")),
-    "roster_manage": ("управляющим; при заморозке — указанным в `/roster manage_access`", lambda u, c: can_manage_rosters(u, c)),
-    "roster_view": ("тем, у кого есть доступ к списку (`/roster access`)", None),
+    "roster_manage": ("управляющим; при заморозке — указанным в `/roster manage` → «Доступ»", lambda u, c: can_manage_rosters(u, c)),
+    "roster_view": ("тем, у кого есть доступ к списку (доступы в `/roster manage`)", None),
     "roster_edit": ("тем, кому выдан доступ «вносить и менять» к списку", None),
     "roster_publish": ("тем, кому выдан доступ «публиковать» к списку", None),
     "freeze_on": ("администраторам и тем, кто может снимать заморозку", lambda u, c: u.guild_permissions.administrator or is_freeze_controller(u, c)),
@@ -7493,38 +7748,18 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
     "access": [
     ],
     "roster": [
+        ('roster manage', 'Секции, публикация, оформление, доступ и удаление выбранного списка.',
+         '/roster manage roster:(из списка)', 'all'),
         ('roster create', 'Когда нужен новый состав: отдел, команда, резерв.',
          '/roster create name:Основной состав', 'roster_manage'),
-        ('roster delete', 'Когда список больше не нужен: бот уберёт и его сообщение в канале.',
-         '/roster delete roster:Основной состав', 'roster_manage'),
         ('roster list', 'Посмотреть все списки, к которым у вас есть доступ.',
          '/roster list', 'roster_view'),
-        ('roster info', 'Узнать, кто управляет списком и опубликован ли он.',
-         '/roster info roster:Основной состав', 'roster_view'),
-        ('roster preview', 'Проверить, как список выглядит, до публикации.',
-         '/roster preview roster:Основной состав', 'roster_view'),
-        ('roster style', 'Когда нужно задать заголовок, цвет и тексты вокруг списка.',
-         '/roster style roster:Основной состав', 'roster_manage'),
-        ('roster access', 'Чтобы доверить конкретный список конкретным людям: вносить и публиковать.',
-         '/roster access roster:Основной состав action:Публиковать target:@Куратор', 'roster_manage'),
-        ('roster manage_access', 'Чтобы во время заморозки списками могли управлять не только создатель и владелец.',
-         '/roster manage_access target:@Куратор', 'roster_manage'),
-        ('roster section_add', 'Разбить список на блоки: руководство, основной состав, резерв.',
-         '/roster section_add roster:Основной состав title:Руководство', 'roster_edit'),
-        ('roster section_rename', 'Когда блок нужно назвать иначе.',
-         '/roster section_rename roster:Основной состав section:Руководство new_title:Ответственные', 'roster_edit'),
-        ('roster section_remove', 'Когда блок больше не нужен.',
-         '/roster section_remove roster:Основной состав section:Резерв force:True', 'roster_edit'),
         ('roster add', 'Добавить человека в состав с должностью, рангом и пометкой.',
          '/roster add roster:Основной состав section:Руководство user:@Иван prefix:Куратор rank:8 note:Стажёр', 'roster_edit'),
         ('roster edit', 'При повышении, переводе в другую секцию или смене пометки.',
          '/roster edit roster:Основной состав user:@Иван rank:9 section:Руководство', 'roster_edit'),
         ('roster remove', 'Когда участник покинул состав.',
          '/roster remove roster:Основной состав user:@Иван', 'roster_edit'),
-        ('roster publish', 'Один раз отправьте список в канал: дальше он обновляется сам при любых изменениях.',
-         '/roster publish roster:Основной состав channel:#состав', 'roster_publish'),
-        ('roster unpublish', 'Если список нужно временно скрыть, не удаляя данные.',
-         '/roster unpublish roster:Основной состав', 'roster_publish'),
     ],
     "freeze": [
         ('freeze on', 'Когда нужно временно запретить любые правки, например на время проверки.',
@@ -7602,39 +7837,7 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/family reset user:@Иван', 'family_settings'),
     ],
     "creator": [
-        ('creator owner_immunity', 'Если владельцу сервера нужно подчиняться тем же правилам, что и остальным.',
-         '/creator owner_immunity enabled:False server_id:(из списка)', 'creator'),
-        ('creator team_mode', 'Когда нужно оставить безграничные права только основному создателю.',
-         '/creator team_mode enabled:True', 'primary'),
-        ('creator servers', 'Обзор всех серверов, где работает бот.',
-         '/creator servers', 'creator'),
-        ('creator unfreeze', 'Аварийно снять заморозку на сервере.',
-         '/creator unfreeze server_id:(из списка)', 'creator'),
-        ('creator health', 'Если бот молчит или не пингует: проверить права в каналах.',
-         '/creator health', 'creator'),
-        ('creator welcome', 'Посмотреть приветствие для новых серверов.', '/creator welcome', 'creator'),
-        ('creator backup', 'Сохранить копию данных прямо сейчас, например перед обновлением.',
-         '/creator backup', 'creator'),
-        ('creator restore', 'Вернуть данные из копии, если что-то пошло не так.',
-         '/creator restore version:(из списка)', 'creator'),
-        ('creator info', 'Проверить, какая версия запущена и жив ли бот.',
-         '/creator info', 'creator'),
-        ('creator presence_set', 'Показать в профиле бота, чем он «занимается».',
-         '/creator presence_set type:Смотрит text:{next} · сбор: {collect}', 'creator'),
-        ('creator presence_add', 'Чтобы статус менялся и показывал разное.',
-         '/creator presence_add text:Штрафов в работе: {fines_open}', 'creator'),
-        ('creator presence_remove', 'Убрать лишний текст из чередования, не трогая остальные.',
-         '/creator presence_remove index:2', 'creator'),
-        ('creator presence_clear', 'Убрать активность полностью.',
-         '/creator presence_clear', 'creator'),
-        ('creator presence_status', 'Показать бота в сети, неактивным или скрытым.',
-         '/creator presence_status status:Не беспокоить', 'creator'),
-        ('creator presence_interval', 'Ускорить или замедлить смену текстов.',
-         '/creator presence_interval seconds:60', 'creator'),
-        ('creator presence_show', 'Проверить, что сейчас показывается и какие тексты в очереди.',
-         '/creator presence_show', 'creator'),
-        ('creator presence_vars', 'Узнать, какие значения можно подставлять в текст статуса.',
-         '/creator presence_vars', 'creator'),
+        ('creator', 'Статус бота, серверы, права, режим команды и копии данных в одной панели.', '/creator', 'creator'),
     ],
 }
 HELP_PAGE = 4
