@@ -41,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "22.0001-alpha"
+BOT_VERSION = "22.0002-alpha"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -853,17 +853,15 @@ class CommunityBot(discord.Client):
         self.tree.add_command(cg)
         self.tree.add_command(au)
         self.tree.add_command(fn)
-        self.tree.add_command(cl)
         self.tree.add_command(fm)
         self.tree.add_command(tx)
-        self.tree.add_command(sg)
         self.tree.add_command(ig)
         self.add_dynamic_items(FineButton, FinePageButton, FineListButton, FamButton, HelpSelect, HelpPageButton, TaxButton, TaxMenuButton, IdeaButton, IdeaOpenButton, WelcomeHelpButton, TaxDMButton, DashButton)   # кнопки штрафов работают и после перезапуска бота
         self.add_view(PanelView())  # кнопки панели работают на любом сообщении панели
         log.info("Версия бота: %s. /ann: %s. /roster: %s. /freeze: %s. /creator: %s. /audit: %s. /fines: %s. /cleanup: %s. /family: %s", BOT_VERSION,
                  ", ".join(c.name for c in ann.commands), ", ".join(c.name for c in rg.commands),
                  ", ".join(c.name for c in fz.commands), ", ".join(c.name for c in cg.commands),
-                 ", ".join(c.name for c in au.commands), ", ".join(c.name for c in fn.commands), ", ".join(c.name for c in cl.commands), ", ".join(c.name for c in fm.commands))
+                 ", ".join(c.name for c in au.commands), ", ".join(c.name for c in fn.commands), "панель", ", ".join(c.name for c in fm.commands))
         for line in help_integrity():   # справка должна знать обо всех командах
             log.warning("Справка /help: %s", line)
         if not SYNC_GUILDS:
@@ -1473,8 +1471,6 @@ class RulesModal(discord.ui.Modal, title="Тексты условий"):
         await audit(i.guild, cfg, i.user.id, "settings", "Изменены тексты условий (`/ann settings`)",
                     is_creator(i.user) and not ann_decision(i.user, cfg, "rules", False)[0])
         await say(i, "✅ Тексты сохранены. Проверьте: `/ann preview`", ephemeral=True)
-
-
 
 
 @ann.command(name="settings", description="Настройки объявлений: каналы, расписание, вид, пинги и доступы")
@@ -3006,7 +3002,7 @@ async def cmd_au_recent(i: discord.Interaction, count: app_commands.Range[int, 1
 #   📄 Выписан и срок оплаты истёк -> отметка «просрочен» и напоминания
 # Профиль, очередь и списки — эфемерные сообщения. Заявки на оплату и обжалование уходят в единый канал с пингом
 # уполномоченных. Права: создатель бота и его команда, владелец сервера (с иммунитетом) — без ограничений;
-# остальные — по спискам /fines access; при заморозке администраторы без явного доступа ничего изменить не могут.
+# остальные — по спискам доступа из /fines settings; при заморозке администраторы без явного доступа ничего изменить не могут.
 FINE_STATUSES = {
     "pending": ("⏳", "На рассмотрении"),
     "active": ("📄", "Выписан"),
@@ -3036,7 +3032,7 @@ class FineError(Exception):
 
 def fines_ok(member: discord.Member, cfg: dict, action: str, creator: bool = True) -> bool:
     """Выписывать / рассматривать штрафы. Создатель бота (и его команда) и владелец (с иммунитетом) — всегда;
-    администраторы — в обычном режиме; при заморозке — только указанные в списках (/fines access)."""
+    администраторы — в обычном режиме; при заморозке — только указанные в списках (/fines settings)."""
     if privileged(member, cfg, creator):
         return True
     explicit = in_access(member, cfg["fines"]["access"][action])
@@ -3444,7 +3440,7 @@ def check_owner(i: discord.Interaction, cfg: dict, f: dict, act: str) -> Optiona
     if act == "appeal" and f["appealed"]:
         return "ℹ️ По этому штрафу обжалование уже подавалось."
     if not i.guild.get_channel(cfg["fines"]["channel"] or 0):
-        return "⚠️ Канал для заявок не настроен. Сообщите уполномоченным: его задаёт `/fines channel`."
+        return "⚠️ Канал для заявок не настроен. Сообщите уполномоченным: его задают в `/fines settings`."
     return None
 
 
@@ -3508,7 +3504,7 @@ async def submit_request(guild: discord.Guild, cfg: dict, f: dict, actor: discor
     """Отправляет заявку (оплата / обжалование) в общий канал. При ошибке данные штрафа не меняются."""
     ch = guild.get_channel(cfg["fines"]["channel"] or 0)
     if ch is None:
-        raise FineError("Канал для заявок не настроен или недоступен. Сообщите уполномоченным: `/fines channel`.")
+        raise FineError("Канал для заявок не настроен или недоступен. Сообщите уполномоченным: `/fines settings`.")
     file, name = None, None
     if att is not None:
         ctype = (att.content_type or "").lower()
@@ -3523,7 +3519,7 @@ async def submit_request(guild: discord.Guild, cfg: dict, f: dict, actor: discor
            "proof_url": f"attachment://{name}" if name else None, "decision": None}
     pings = review_pings(cfg)
     head = ("💳 Новая оплата штрафа" if kind == "payment" else "⚖️ Новое обжалование штрафа")
-    content = f"{pings}\n{head} #{f['id']}" if pings else f"{head} #{f['id']} (уполномоченные не заданы: `/fines access`)"
+    content = f"{pings}\n{head} #{f['id']}" if pings else f"{head} #{f['id']} (уполномоченные не заданы: `/fines settings`)"
     try:
         msg = await ch.send(content=content, embed=request_embed(cfg, f, req), file=file or discord.utils.MISSING,
                             view=request_view(f["id"], kind),
@@ -3723,11 +3719,6 @@ async def _fines_wait():
 
 # ── команды
 fn = app_commands.Group(name="fines", description="Штрафы: профиль, выписывание, оплата", guild_only=True)
-
-
-def fines_settings_gate(i: discord.Interaction, cfg: dict) -> Optional[str]:
-    ok, text = ann_decision(i.user, cfg, "fines_settings")   # как остальные настройки: управляющие, при заморозке — «контролёры»
-    return None if ok else text
 
 
 def staff_gate(i: discord.Interaction, cfg: dict) -> Optional[str]:
@@ -4134,84 +4125,9 @@ async def cmd_f_notify(i: discord.Interaction, enabled: bool):
     await follow(i, f"✅ Личные уведомления о штрафах включены. {result}{note}", ephemeral=True)
 
 
-@fn.command(name="channel", description="Единый канал для заявок: оплаты и обжалования штрафов")
-async def cmd_f_channel(i: discord.Interaction, channel: Optional[discord.TextChannel] = None):
-    cfg = bot.store.cfg(i.guild_id)
-    if (err := fines_settings_gate(i, cfg)):
-        return await say(i, err, ephemeral=True)
-    cfg["fines"]["channel"] = channel.id if channel else None
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "fines", f"Канал заявок по штрафам: {channel.mention if channel else 'не задан'}",
-                is_creator(i.user) and not ann_decision(i.user, cfg, "fines_settings", False)[0])
-    await say(i, 
-        f"✅ Заявки по штрафам: {channel.mention}" if channel else "✅ Канал заявок снят: оплата и обжалование "
-        "станут недоступны, пока его не задать.", ephemeral=True)
-
-
-@fn.command(name="access", description="Доступ к штрафам: кто выписывает и кто рассматривает")
-@app_commands.describe(action="Действие", target="Пользователь или роль", enabled="Да — выдать доступ, нет — забрать")
-@app_commands.choices(action=[app_commands.Choice(name=l[:100], value=a) for a, l in FINE_ACTIONS.items()])
-async def cmd_f_access(i: discord.Interaction, action: app_commands.Choice[str],
-                       target: Union[discord.Member, discord.Role], enabled: bool = True):
-    cfg = bot.store.cfg(i.guild_id)
-    if (err := fines_settings_gate(i, cfg)):
-        return await say(i, err, ephemeral=True)
-    acc = cfg["fines"]["access"][action.value]
-    lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
-    if enabled and target.id not in lst:
-        lst.append(target.id)
-    if not enabled and target.id in lst:
-        lst.remove(target.id)
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "access",
-                f"Штрафы · {action.name}: {target.mention} — {'доступ выдан' if enabled else 'доступ убран'}",
-                is_creator(i.user) and not ann_decision(i.user, cfg, "fines_settings", False)[0])
-    await say(i, 
-        f"✅ **{action.name}**\n{target.mention}: {'доступ выдан' if enabled else 'доступ убран'}\n"
-        f"Сейчас имеют доступ: {format_access(acc)}\n"
-        + ("ℹ️ Уполномоченные из этого списка получают пинг в канале заявок." if action.value == "review" else ""),
-        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-
-
-@fn.command(name="settings", description="Настройки штрафов: валюта, срок, уведомления, видимость причин")
-@app_commands.describe(currency="Подпись после суммы, например $ («-» — убрать)",
-                       public_reason="Показывать причину штрафа всем, кто смотрит профиль",
-                       announce_hint="Показывать в объявлении команду для оплаты",
-                       notify_dm="Присылать участникам личные уведомления о штрафах",
-                       self_review="Запретить рассматривать штрафы, выписанные на самого себя",
-                       due_days="Срок оплаты по умолчанию в днях после одобрения (0 — без срока)")
-async def cmd_f_settings(i: discord.Interaction, currency: Optional[app_commands.Range[str, 1, 10]] = None,
-                         public_reason: Optional[bool] = None, announce_hint: Optional[bool] = None,
-                         notify_dm: Optional[bool] = None, self_review: Optional[bool] = None,
-                         due_days: Optional[app_commands.Range[int, 0, 365]] = None):
-    cfg = bot.store.cfg(i.guild_id)
-    fi = cfg["fines"]
-    if all(v is None for v in (currency, public_reason, announce_hint, notify_dm, self_review, due_days)):
-        fch = f"<#{fi['channel']}>" if fi["channel"] else "не задан"
-        yn = lambda v: "да" if v else "нет"
-        sm = fines_summary(cfg)
-        return await say(i, 
-            f"**Канал заявок:** {fch}\n**Выписывают:** {format_access(fi['access']['issue'])}\n"
-            f"**Рассматривают:** {format_access(fi['access']['review'])}\n**Валюта:** {fi['currency'] or '—'}\n"
-            f"**Срок оплаты по умолчанию:** {str(fi['due_days']) + ' дн.' if fi['due_days'] else 'без срока'}\n"
-            f"**Причина видна всем:** {yn(fi['public_reason'])}\n**Подсказка в объявлении:** {yn(fi['announce_hint'])}\n"
-            f"**Личные уведомления:** {yn(fi['notify_dm'])} (отключили сами: {len(fi['dm_off'])})\n"
-            f"**Запрет рассматривать свои штрафы:** {yn(fi['self_review'])}\n"
-            f"**Сейчас:** открытых {sm['open']}, ждут решения {sm['review']}, просрочено {sm['overdue']}",
-            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-    if (err := fines_settings_gate(i, cfg)):
-        return await say(i, err, ephemeral=True)
-    if currency is not None:
-        fi["currency"] = "" if currency.strip() == "-" else currency.strip()
-    for key, val in (("public_reason", public_reason), ("announce_hint", announce_hint), ("notify_dm", notify_dm),
-                     ("self_review", self_review), ("due_days", due_days)):
-        if val is not None:
-            fi[key] = val
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "fines", "Изменены настройки штрафов (`/fines settings`)",
-                is_creator(i.user) and not ann_decision(i.user, cfg, "fines_settings", False)[0])
-    await say(i, "✅ Настройки штрафов сохранены. Проверить: `/fines settings` без параметров.",
-                                  ephemeral=True)
+@fn.command(name="settings", description="Настройки штрафов: панель")
+async def cmd_f_settings(i: discord.Interaction):
+    await open_setup(i, "fineset")
 
 
 # ───────────────────────────── очистка хранилища (/cleanup) ─────────────────────────────
@@ -4327,9 +4243,6 @@ def orphan_servers() -> list:
     return [gid for gid in bot.store.data if not bot.get_guild(int(gid))] if bot.is_ready() else []
 
 
-cl = app_commands.Group(name="cleanup", description="Очистка хранилища: журнал, штрафы, кэши хостинга", guild_only=True)
-
-
 def cleanup_gate(i: discord.Interaction, cfg: dict) -> Optional[str]:
     ok, text = ann_decision(i.user, cfg, "cleanup")   # как остальные настройки: управляющие, при заморозке — «контролёры»
     return None if ok else text
@@ -4344,8 +4257,7 @@ def only_creator(i: discord.Interaction) -> Optional[str]:
 CLEAN_TARGET_CHOICES = [app_commands.Choice(name=n, value=k) for k, n in CLEAN_TARGETS.items()]
 
 
-@cl.command(name="status", description="Сколько места занимают данные и как настроена автоочистка")
-async def cmd_cl_status(i: discord.Interaction):
+async def cleanup_status(i: discord.Interaction):
     cfg = bot.store.cfg(i.guild_id)
     if not (is_manager(i.user) or is_freeze_controller(i.user, cfg) or is_creator(i.user)):
         return await say(i, "🚫 Нужны права «Управление сервером» или доступ «контролёра».", ephemeral=True)
@@ -4379,17 +4291,10 @@ async def cmd_cl_status(i: discord.Interaction):
                            f"Данные серверов, где бота нет: {len(orphans)} ({fmt_size(sum(json_size(bot.store.data[g]) for g in orphans))})\n"
                            + ("\n".join(f"{n}: {fmt_size(path_size(p))}" for n, p in host) or "Кэшей для очистки нет")),
                     inline=False)
-    e.add_field(name="🧹 Действия", value="Очистить: `/cleanup now` · автоочистка: `/cleanup auto`", inline=False)
     await say(i, embed=e, ephemeral=True)
 
 
-@cl.command(name="now", description="Очистить сразу: журнал или завершённые штрафы за период или за всё время")
-@app_commands.describe(target="Что очистить", older_than_days="Удалить записи старше N дней",
-                       date_from="Период: с даты ДД.ММ.ГГГГ", date_to="Период: по дату ДД.ММ.ГГГГ включительно",
-                       everything="Удалить всё за всё время", kind="Только для журнала: тип записей")
-@app_commands.choices(target=CLEAN_TARGET_CHOICES,
-                      kind=[app_commands.Choice(name=n, value=k) for k, n in KIND_NAMES.items()])
-async def cmd_cl_now(i: discord.Interaction, target: app_commands.Choice[str],
+async def cleanup_now(i: discord.Interaction, target: app_commands.Choice[str],
                      older_than_days: Optional[app_commands.Range[int, 1, 3650]] = None,
                      date_from: Optional[str] = None, date_to: Optional[str] = None, everything: bool = False,
                      kind: Optional[app_commands.Choice[str]] = None):
@@ -4436,11 +4341,7 @@ async def cmd_cl_now(i: discord.Interaction, target: app_commands.Choice[str],
     await say(i, "\n".join(lines), view=ConfirmView(i.user.id, do, recheck=recheck), ephemeral=True)
 
 
-@cl.command(name="auto", description="Автоочистка по расписанию: как часто и сколько дней хранить")
-@app_commands.describe(target="Что чистить автоматически", frequency="Как часто чистить",
-                       keep_days="Сколько дней хранить записи (старше удаляются; 0 — удалять всё). По умолчанию — как период")
-@app_commands.choices(target=CLEAN_TARGET_CHOICES, frequency=[app_commands.Choice(name=n, value=d) for d, n in FREQ_CHOICES])
-async def cmd_cl_auto(i: discord.Interaction, target: app_commands.Choice[str], frequency: app_commands.Choice[int],
+async def cleanup_auto(i: discord.Interaction, target: app_commands.Choice[str], frequency: app_commands.Choice[int],
                       keep_days: Optional[app_commands.Range[int, 0, 3650]] = None):
     cfg = bot.store.cfg(i.guild_id)
     if (err := cleanup_gate(i, cfg)):
@@ -4463,8 +4364,7 @@ async def cmd_cl_auto(i: discord.Interaction, target: app_commands.Choice[str], 
         + "\nПока включена заморозка, автоочистка приостанавливается.", ephemeral=True)
 
 
-@cl.command(name="servers", description="Удалить данные серверов, на которых бота уже нет (создатель бота)")
-async def cmd_cl_servers(i: discord.Interaction):
+async def cleanup_servers(i: discord.Interaction):
     if (err := only_creator(i)):
         return await say(i, err, ephemeral=True)
     if not bot.is_ready():
@@ -4487,8 +4387,7 @@ async def cmd_cl_servers(i: discord.Interaction):
         view=ConfirmView(i.user.id, do, recheck=lambda inter: only_creator(inter)), ephemeral=True)
 
 
-@cl.command(name="files", description="Удалить кэши на хостинге: __pycache__, кэш pip, временный файл (создатель бота)")
-async def cmd_cl_files(i: discord.Interaction):
+async def cleanup_files(i: discord.Interaction):
     if (err := only_creator(i)):
         return await say(i, err, ephemeral=True)
     targets = host_targets()
@@ -5836,113 +5735,9 @@ async def cmd_tax_exempt(i: discord.Interaction, user: discord.Member,
     await follow(i, f"✅ {user.mention}: освобождение {text}.", ephemeral=True)
 
 
-@tx.command(name="settings", description="Настройки налога (без параметров — показать)")
-@app_commands.describe(enabled="Включить учёт налога", amount="Сумма за неделю", source="Откуда брать плательщиков",
-                       roster="Список составов (если источник — список)", role="Роль плательщиков (если источник — роль)",
-                       role1="Штрафная роль №1", role2="Штрафная роль №2", rank_mode="Что делать с рангом",
-                       channel="Канал заявок на оплату", week_start="С какого дня начинается неделя",
-                       report_channel="Канал сводки (по умолчанию — канал заявок)",
-                       remind_hours="За сколько часов напоминать неоплатившим в ЛС (0 — выключить)")
-@app_commands.choices(source=[app_commands.Choice(name="Список /roster", value="roster"),
-                              app_commands.Choice(name="Роль Discord", value="role")],
-                      rank_mode=[app_commands.Choice(name="Снимать ранг и возвращать после оплаты", value="remove"),
-                                 app_commands.Choice(name="Оставлять ранг", value="keep")],
-                      week_start=[app_commands.Choice(name=n, value=k) for k, n in enumerate(WEEKDAY_NAMES)])
-@app_commands.autocomplete(roster=roster_ac)
-async def cmd_tax_settings(i: discord.Interaction, enabled: Optional[bool] = None,
-                           amount: Optional[app_commands.Range[int, 1, 1_000_000_000]] = None,
-                           source: Optional[app_commands.Choice[str]] = None, roster: Optional[str] = None,
-                           role: Optional[discord.Role] = None, role1: Optional[discord.Role] = None,
-                           role2: Optional[discord.Role] = None, rank_mode: Optional[app_commands.Choice[str]] = None,
-                           channel: Optional[discord.TextChannel] = None,
-                           week_start: Optional[app_commands.Choice[int]] = None,
-                           report_channel: Optional[discord.TextChannel] = None,
-                           remind_hours: Optional[app_commands.Range[int, 0, 144]] = None):
-    cfg = bot.store.cfg(i.guild_id)
-    ok, why = ann_decision(i.user, cfg, "tax_settings")
-    if not ok:
-        return await say(i, why, ephemeral=True)
-    if all(v is None for v in (enabled, amount, source, roster, role, role1, role2, rank_mode, channel,
-                               week_start, report_channel, remind_hours)):
-        return await open_setup(i, "tax")
-    t = cfg["tax"]
-    new = {"amount": amount, "source": source and source.value, "roster": roster, "role": role and role.id,
-           "role1": role1 and role1.id, "role2": role2 and role2.id, "rank_mode": rank_mode and rank_mode.value,
-           "channel": channel and channel.id, "week_start": week_start.value if week_start else None,
-           "report_channel": report_channel and report_channel.id, "remind_hours": remind_hours}
-    errors = []
-    if roster is not None and roster not in cfg["rosters"]:
-        errors.append("такого списка нет, выберите из подсказок")
-    if (source and source.value == "role" or role) and not bot.intents.members:
-        errors.append("для роли нужен Server Members Intent: включите его в Developer Portal и задайте "
-                      "`MEMBERS_INTENT=1` на хостинге, либо используйте список")
-    r1, r2 = new["role1"] or t["role1"], new["role2"] or t["role2"]
-    if r1 and r1 == r2:
-        errors.append("штрафные роли №1 и №2 должны быть разными")
-    for x in (role1, role2):
-        if x and (not x.is_assignable() or x.id in t["rank_roles"]):
-            errors.append(f"роль {x.name} бот не сможет выдавать или она отмечена как ранговая")
-    if not errors:
-        t.update({k: v for k, v in new.items() if v is not None})
-        if enabled and tax_missing(cfg):
-            errors.append("чтобы включить, задайте: " + ", ".join(tax_missing(cfg)))
-        elif enabled is not None:
-            t["enabled"] = enabled
-        bot.store.save()
-    if errors:
-        return await say(i, "❌ " + "; ".join(errors) + ".", ephemeral=True)
-    changed = enabled is not None or any(v is not None for v in new.values())
-    name = cfg["rosters"].get(t["roster"] or "", {}).get("name", "не задан")
-    who = f"список «{name}»" if t["source"] == "roster" else (f"роль <@&{t['role']}>" if t["role"] else "роль не задана")
-    ref = lambda v, kind: f"<{kind}{v}>" if v else "не задано"
-    e = discord.Embed(title="💰 Настройки налога", colour=discord.Colour.gold(), description=(
-        f"**Учёт:** {'включён' if t['enabled'] else 'выключен'}\n**Сумма за неделю:** {money(cfg, t['amount'])}\n"
-        f"**Плательщики:** {who}\n**Штрафные роли:** {ref(t['role1'], '@&')} · {ref(t['role2'], '@&')}\n"
-        f"**Ранг:** {'снимается и возвращается' if t['rank_mode'] == 'remove' else 'остаётся'}\n"
-        f"**Ранговые роли:** {' '.join(f'<@&{x}>' for x in t['rank_roles']) or 'не заданы'}\n"
-        f"**Канал заявок:** {ref(t['channel'], '#')}\n"
-        f"**Канал сводки:** {ref(t['report_channel'] or t['channel'], '#')}\n"
-        f"**Неделя начинается:** {WEEKDAY_NAMES[t['week_start']].lower()}\n"
-        f"**Напоминание в ЛС:** {'за %d ч.' % t['remind_hours'] if t['remind_hours'] else 'выключено'}"))
-    if changed:
-        await audit(i.guild, cfg, i.user.id, "tax", "Изменены настройки налога")
-    await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-
-
-@tx.command(name="ranks", description="Отметить роль как ранговую (снимается при долге)")
-@app_commands.describe(role="Роль ранга", enabled="Да — ранговая, нет — убрать из списка")
-async def cmd_tax_ranks(i: discord.Interaction, role: discord.Role, enabled: bool = True):
-    cfg = bot.store.cfg(i.guild_id)
-    ok, why = ann_decision(i.user, cfg, "tax_ranks")
-    if not ok:
-        return await say(i, why, ephemeral=True)
-    t = cfg["tax"]
-    if enabled and (not role.is_assignable() or role.id in (t["role1"], t["role2"])):
-        return await say(i, "❌ Эту роль бот не сможет снимать, или она штрафная.", ephemeral=True)
-    t["rank_roles"] = [x for x in t["rank_roles"] if x != role.id] + ([role.id] if enabled else [])
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "tax", f"Ранговая роль <@&{role.id}> {'добавлена' if enabled else 'убрана'}")
-    await say(i, f"✅ Роль {role.mention} {'добавлена в ранговые' if enabled else 'убрана из ранговых'}.",
-                                  ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-
-
-@tx.command(name="access", description="Кто проверяет оплату и кто вносит вручную")
-@app_commands.describe(action="Действие", target="Участник или роль", enabled="Да — выдать, нет — забрать")
-@app_commands.choices(action=[app_commands.Choice(name=n, value=k) for k, n in TAX_ACTIONS.items()])
-async def cmd_tax_access(i: discord.Interaction, action: app_commands.Choice[str],
-                         target: Union[discord.Member, discord.Role], enabled: bool = True):
-    cfg = bot.store.cfg(i.guild_id)
-    ok, why = ann_decision(i.user, cfg, "tax_access")
-    if not ok:
-        return await say(i, why, ephemeral=True)
-    acc = cfg["tax"]["access"][action.value]
-    key = "roles" if isinstance(target, discord.Role) else "users"
-    acc[key] = [x for x in acc[key] if x != target.id] + ([target.id] if enabled else [])
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "access",
-                f"Налог, «{action.name}»: {'выдан' if enabled else 'забран'} доступ {target.mention}")
-    await say(i, f"✅ «{action.name}»: {format_access(acc)}", ephemeral=True,
-                                  allowed_mentions=discord.AllowedMentions.none())
+@tx.command(name="settings", description="Настройки налога: панель")
+async def cmd_tax_settings(i: discord.Interaction):
+    await open_setup(i, "tax")
 
 
 # ── недели
@@ -6166,83 +5961,6 @@ def style_section(embed: discord.Embed, guild_id: Optional[int], kind: str, reco
     if url:
         embed.set_image(url=url)
     return embed
-
-
-sg = app_commands.Group(name="style", description="Цвета и баннеры сообщений бота", guild_only=True)
-
-
-async def style_gate(i: discord.Interaction) -> Optional[dict]:
-    cfg = bot.store.cfg(i.guild_id)
-    ok, why = ann_decision(i.user, cfg, "style")
-    if not ok:
-        await say(i, why, ephemeral=True)
-        return None
-    return cfg
-
-
-@sg.command(name="color", description="Цвет полосы для типа сообщений")
-@app_commands.describe(kind="Тип сообщений", colour="HEX, например #E74C3C (пусто — стандартный)")
-@app_commands.choices(kind=[app_commands.Choice(name=n, value=k) for k, n in STYLE_NAMES.items()])
-async def cmd_style_color(i: discord.Interaction, kind: app_commands.Choice[str], colour: Optional[str] = None):
-    if (cfg := await style_gate(i)) is None:
-        return
-    value = (colour or "").strip().lstrip("#").upper()
-    if value and not re.fullmatch(r"[0-9A-F]{6}", value):
-        return await say(i, "❌ Цвет — шесть символов HEX, например `#E74C3C`.", ephemeral=True)
-    if value:
-        cfg["style"]["colours"][kind.value] = value
-    else:
-        cfg["style"]["colours"].pop(kind.value, None)
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "settings", f"Цвет «{kind.name}»: {'#' + value if value else 'стандартный'}")
-    e = discord.Embed(description=f"✅ Цвет «{kind.name}»: {'#' + value if value else 'стандартный'}.",
-                      colour=style_colour(i.guild_id, kind.value, discord.Colour.blurple()))
-    await say(i, embed=e, ephemeral=True)
-
-
-@sg.command(name="banner", description="Картинка внизу карточек раздела")
-@app_commands.describe(section="Раздел", url="Постоянная прямая ссылка https:// на картинку (пусто — убрать)")
-@app_commands.choices(section=[app_commands.Choice(name=STYLE_NAMES[k], value=k) for k in STYLE_SECTIONS])
-async def cmd_style_banner(i: discord.Interaction, section: app_commands.Choice[str], url: Optional[str] = None):
-    if (cfg := await style_gate(i)) is None:
-        return
-    url = (url or "").strip()
-    if url and (not re.fullmatch(r"https://\S{4,500}", url)
-                or re.match(r"https://(cdn|media)\.discordapp\.(com|net)/", url)):
-        return await say(i, "❌ Нужна прямая ссылка `https://` на картинку. Ссылки на вложения Discord не подходят: "
-                            "они перестают работать примерно через сутки.", ephemeral=True)
-    if url:
-        cfg["style"]["banners"][section.value] = url
-    else:
-        cfg["style"]["banners"].pop(section.value, None)
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "settings", f"Баннер «{section.name}» {'задан' if url else 'убран'}")
-    e = discord.Embed(description=f"✅ Баннер «{section.name}» {'задан. Так он выглядит:' if url else 'убран.'}",
-                      colour=discord.Colour.blurple())
-    if url:
-        e.set_image(url=url)
-    await say(i, embed=e, ephemeral=True)
-
-
-@sg.command(name="show", description="Текущие цвета и баннеры")
-async def cmd_style_show(i: discord.Interaction):
-    if (cfg := await style_gate(i)) is None:
-        return
-    s = cfg["style"]
-    lines = [f"**{n}:** {'#' + s['colours'][k] if k in s['colours'] else 'стандартный цвет'}"
-             + (f" · [баннер]({s['banners'][k]})" if k in s["banners"] else "") for k, n in STYLE_NAMES.items()]
-    await say(i, embed=discord.Embed(title="🎨 Оформление", description="\n".join(lines),
-                                     colour=discord.Colour.blurple()), ephemeral=True)
-
-
-@sg.command(name="reset", description="Вернуть стандартные цвета и убрать баннеры")
-async def cmd_style_reset(i: discord.Interaction):
-    if (cfg := await style_gate(i)) is None:
-        return
-    cfg["style"] = {"colours": {}, "banners": {}}
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "settings", "Оформление сброшено")
-    await say(i, "✅ Вернул стандартное оформление.", ephemeral=True)
 
 
 # ───────────────────────────── предложения (/suggest) ─────────────────────────────
@@ -6535,45 +6253,9 @@ async def cmd_idea_panel(i: discord.Interaction):
     await say(i, "✅ Панель опубликована.", ephemeral=True)
 
 
-@ig.command(name="settings", description="Настройки предложений (без параметров — показать)")
-@app_commands.describe(channel="Куда приходят предложения", anonymous="Разрешить анонимные",
-                       cooldown="Пауза между предложениями одного участника, минут")
-async def cmd_idea_settings(i: discord.Interaction, channel: Optional[discord.TextChannel] = None,
-                            anonymous: Optional[bool] = None,
-                            cooldown: Optional[app_commands.Range[int, 0, 10080]] = None):
-    cfg = bot.store.cfg(i.guild_id)
-    ok, why = ann_decision(i.user, cfg, "suggest_settings")
-    if not ok:
-        return await say(i, why, ephemeral=True)
-    data = cfg["ideas"]
-    new = {"channel": channel and channel.id, "anonymous": anonymous, "cooldown": cooldown}
-    changed = {k: v for k, v in new.items() if v is not None}
-    if changed:
-        data.update(changed)
-        bot.store.save()
-        await audit(i.guild, cfg, i.user.id, "ideas", "Изменены настройки предложений")
-    await say(i, embed=discord.Embed(title="💡 Настройки предложений", colour=discord.Colour.blurple(), description=(
-        f"**Канал:** {'<#%d>' % data['channel'] if data['channel'] else 'не задан'}\n"
-        f"**Анонимные:** {'разрешены' if data['anonymous'] else 'запрещены'}\n"
-        f"**Пауза:** {data['cooldown']} мин.\n**Рассматривают:** {format_access(data['access'])}")),
-        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-
-
-@ig.command(name="access", description="Кто рассматривает предложения")
-@app_commands.describe(target="Участник или роль", enabled="Да — выдать, нет — забрать")
-async def cmd_idea_access(i: discord.Interaction, target: Union[discord.Member, discord.Role], enabled: bool = True):
-    cfg = bot.store.cfg(i.guild_id)
-    ok, why = ann_decision(i.user, cfg, "suggest_access")
-    if not ok:
-        return await say(i, why, ephemeral=True)
-    acc = cfg["ideas"]["access"]
-    key = "roles" if isinstance(target, discord.Role) else "users"
-    acc[key] = [x for x in acc[key] if x != target.id] + ([target.id] if enabled else [])
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "access",
-                f"Предложения: {'выдан' if enabled else 'забран'} доступ {target.mention}")
-    await say(i, f"✅ Рассматривают: {format_access(acc)}", ephemeral=True,
-              allowed_mentions=discord.AllowedMentions.none())
+@ig.command(name="settings", description="Настройки предложений: панель")
+async def cmd_idea_settings(i: discord.Interaction):
+    await open_setup(i, "ideas")
 
 
 # ───────────────────────────── приветствие на новом сервере ─────────────────────────────
@@ -6830,15 +6512,25 @@ async def cmd_c_backup(i: discord.Interaction):
 SETUP_PAGES = {
     "channels": ("📣 Каналы", "Куда отправлять объявление, сбор, журнал и заявки по штрафам"),
     "schedule": ("🗓 Расписание", "День и время объявления, напоминания"),
-    "tax": ("💰 Налог: основное", "Кто платит и куда приходят заявки"),
-    "roles": ("🎖 Налог: роли", "Штрафные и ранговые роли"),
-    "other": ("⚙️ Прочее", "Неделя, предложения и переключатели"),
-    "access": ("🔑 Доступы: налог и идеи", "Кто проверяет оплату и предложения"),
-    "fines": ("🔑 Доступы: штрафы", "Кто выписывает и рассматривает"),
     "look": ("🎨 Объявление: вид", "Оформление, тексты условий и пустые поля"),
     "pings": ("🔔 Объявление: пинги", "Кого упоминать и когда напоминать о сборе"),
-    "annaccess": ("📝 Доступы: объявления", "Кто вносит списки, фиксирует и отправляет досрочно"),
+    "tax": ("💰 Налог: основное", "Кто платит и куда приходят заявки"),
+    "taxmore": ("🧮 Налог: сумма и неделя", "Сумма, начало недели, включение учёта"),
+    "roles": ("🎖 Налог: роли", "Штрафные и ранговые роли"),
+    "fineset": ("💳 Штрафы", "Правила, уведомления, валюта и срок"),
+    "ideas": ("💡 Предложения", "Канал, пауза и анонимность"),
+    "style": ("🖌 Оформление", "Цвета и баннеры сообщений"),
+    "cleanup": ("🧹 Очистка", "Журнал, завершённые штрафы и автоочистка"),
+    "access": ("🔑 Доступы", "Кому что разрешено: выберите действие"),
 }
+ACCESS_TARGETS = {key: (f"Объявления: {name}", lambda c, key=key: c["access"][key]) for key, name in ACTIONS}
+ACCESS_TARGETS.update({
+    "tax_review": ("Налог: проверять оплату", lambda c: c["tax"]["access"]["review"]),
+    "tax_manage": ("Налог: вносить вручную", lambda c: c["tax"]["access"]["manage"]),
+    "fines_issue": ("Штрафы: выписывать", lambda c: c["fines"]["access"]["issue"]),
+    "fines_review": ("Штрафы: рассматривать", lambda c: c["fines"]["access"]["review"]),
+    "ideas": ("Предложения: рассматривать", lambda c: c["ideas"]["access"]),
+})
 
 
 def setup_checklist(cfg: dict) -> list:
@@ -6849,7 +6541,7 @@ def setup_checklist(cfg: dict) -> list:
            (bool(cfg["fines"]["channel"]), "канал заявок по штрафам")]
     out.append((t["enabled"], "учёт налога включён" if t["enabled"] else
                 "учёт налога: не задано " + ", ".join(tax_missing(cfg)) if tax_missing(cfg)
-                else "учёт налога выключен (страница «Прочее»)"))
+                else "учёт налога выключен (раздел «Налог: сумма и неделя»)"))
     out.append((bool(cfg["ideas"]["channel"]), "канал предложений"))
     return out
 
@@ -6867,19 +6559,24 @@ def setup_embed(guild: discord.Guild, cfg: dict, page: str) -> discord.Embed:
         "tax": [("Плательщики", "список: " + cfg["rosters"].get(t["roster"] or "", {}).get("name", "не выбран")
                  if t["source"] == "roster" else f"роль: {role(t['role'])}"),
                 ("Канал заявок", ch(t["channel"])), ("Канал сводки", ch(t["report_channel"] or t["channel"])),
-                ("Сумма за неделю", money(cfg, t["amount"]) + " (меняется в `/tax settings amount`)")],
+                ("Сумма за неделю", money(cfg, t["amount"]))],
         "roles": [("Штрафная №1", role(t["role1"])), ("Штрафная №2", role(t["role2"])),
                   ("Ранговые", " ".join(f"<@&{x}>" for x in t["rank_roles"]) or "не выбраны"),
                   ("Ранг при долге", "снимается и возвращается" if t["rank_mode"] == "remove" else "остаётся")],
-        "other": [("Неделя начинается", WEEKDAY_NAMES[t["week_start"]].lower()),
-                  ("Канал предложений", ch(cfg["ideas"]["channel"])),
-                  ("Учёт налога", "включён" if t["enabled"] else "выключен"),
-                  ("Анонимные предложения", "разрешены" if cfg["ideas"]["anonymous"] else "запрещены")],
-        "access": [("Проверяют оплату", format_access(t["access"]["review"])),
-                   ("Вносят вручную", format_access(t["access"]["manage"])),
-                   ("Рассматривают идеи", format_access(cfg["ideas"]["access"]))],
-        "fines": [("Выписывают", format_access(cfg["fines"]["access"]["issue"])),
-                  ("Рассматривают", format_access(cfg["fines"]["access"]["review"]))],
+        "taxmore": [("Учёт налога", "включён" if t["enabled"] else "выключен"),
+                    ("Сумма за неделю", money(cfg, t["amount"])),
+                    ("Неделя начинается", WEEKDAY_NAMES[t["week_start"]].lower())],
+        "fineset": [("Валюта", cfg["fines"]["currency"] or "—"),
+                    ("Срок оплаты", f"{cfg['fines']['due_days']} дн." if cfg["fines"]["due_days"] else "без срока"),
+                    ("Канал заявок", ch(cfg["fines"]["channel"]) + " (меняется в разделе «Каналы»)")],
+        "ideas": [("Канал", ch(cfg["ideas"]["channel"])),
+                  ("Пауза", f"{cfg['ideas']['cooldown']} мин."),
+                  ("Анонимные", "разрешены" if cfg["ideas"]["anonymous"] else "запрещены")],
+        "style": lambda: [(n, ("#" + cfg["style"]["colours"][k] if k in cfg["style"]["colours"] else "обычный цвет")
+                           + (" · баннер" if k in cfg["style"]["banners"] else "")) for k, n in STYLE_NAMES.items()],
+        "cleanup": lambda: [("Записей в журнале", str(len(cfg["journal"])))] + [
+            (f"Автоочистка · {n}", f"каждые {cfg['cleanup'][k]['every_days']} дн."
+             if cfg["cleanup"][k]["every_days"] else "выключена") for k, n in CLEAN_TARGETS.items()],
         "look": lambda: [("Заголовок", cfg["embed_title"] or "нет"), ("Цвет", cfg["embed_colour"]),
                          ("Картинка", "есть" if cfg["embed_image"] else "нет")]
         + [(f"Если пусто «{n}»", cfg["fallbacks"][k][:100]) for k, n in FIELDS],
@@ -6887,7 +6584,7 @@ def setup_embed(guild: discord.Guild, cfg: dict, page: str) -> discord.Embed:
                           ("Пинг вносящих при сборе", "да" if cfg["collect_ping"] else "нет"),
                           ("Незафиксированные списки", "использовать" if cfg["use_unfixed"] else "не использовать"),
                           ("Напоминание о сборе", f"за {cfg['remind']} мин." if cfg["remind"] else "выключено")],
-        "annaccess": lambda: [(n, format_access(cfg["access"][a])[:300]) for a, n in ACTIONS],
+        "access": lambda: [(n, format_access(get(cfg))[:250]) for n, get in ACCESS_TARGETS.values()],
     }
     values = values[page]() if callable(values[page]) else values[page]
     title, about = SETUP_PAGES[page]
@@ -7013,26 +6710,6 @@ class SetupView(discord.ui.View):
             await i.response.send_modal(SetupTimeModal(self, bot.store.cfg(i.guild_id)))
         self.button(4, "Время, сбор и другой пояс", discord.ButtonStyle.primary, ask)
 
-    def page_tax(self, guild, cfg):
-        t = cfg["tax"]
-
-        def source(c, v):
-            if v == "role" and not bot.intents.members:
-                return ("Для роли нужен Server Members Intent: включите его в Developer Portal "
-                        "и задайте `MEMBERS_INTENT=1` на хостинге.")
-            c["tax"]["source"] = v
-        self.choice(1, "Плательщики", [("roster", "из списка /roster"), ("role", "по роли")], t["source"], source)
-        if t["source"] == "roster" and cfg["rosters"]:
-            rosters = [(k, r["name"][:60]) for k, r in list(cfg["rosters"].items())[:25]]
-            self.choice(2, "Список", rosters, t["roster"], lambda c, v: c["tax"].__setitem__("roster", v))
-        elif t["source"] == "role":
-            self.roles(guild, 2, "Роль плательщиков", [t["role"]],
-                       lambda c, v: c["tax"].__setitem__("role", v[0].id if v else None), many=False)
-        self.channel(guild, 3, "Канал заявок на оплату", t["channel"],
-                     lambda c, v: c["tax"].__setitem__("channel", v))
-        self.channel(guild, 4, "Канал сводки (пусто — канал заявок)", t["report_channel"],
-                     lambda c, v: c["tax"].__setitem__("report_channel", v))
-
     def page_roles(self, guild, cfg):
         t = cfg["tax"]
 
@@ -7056,45 +6733,6 @@ class SetupView(discord.ui.View):
         self.roles(guild, 3, "Ранговые роли (можно несколько)", t["rank_roles"], ranks)
         self.choice(4, "Ранг при долге", [("remove", "снимать и возвращать"), ("keep", "оставлять")],
                     t["rank_mode"], lambda c, v: c["tax"].__setitem__("rank_mode", v))
-
-    def page_other(self, guild, cfg):
-        self.choice(1, "Начало недели", list(enumerate(WEEKDAY_NAMES)), cfg["tax"]["week_start"],
-                    lambda c, v: c["tax"].__setitem__("week_start", int(v)))
-        self.channel(guild, 2, "Канал предложений", cfg["ideas"]["channel"],
-                     lambda c, v: c["ideas"].__setitem__("channel", v))
-
-        def toggle_tax(c):
-            if not c["tax"]["enabled"] and tax_missing(c):
-                return "Чтобы включить учёт, задайте: " + ", ".join(tax_missing(c))
-            c["tax"]["enabled"] = not c["tax"]["enabled"]
-
-        def toggle_anon(c):
-            c["ideas"]["anonymous"] = not c["ideas"]["anonymous"]
-
-        async def tax_cb(i):
-            await self.apply(i, toggle_tax, "учёт налога переключён")
-
-        async def anon_cb(i):
-            await self.apply(i, toggle_anon, "анонимные предложения переключены")
-        on = cfg["tax"]["enabled"]
-        self.button(3, "Выключить учёт налога" if on else "Включить учёт налога",
-                    discord.ButtonStyle.danger if on else discord.ButtonStyle.success, tax_cb)
-        self.button(3, "Анонимные идеи: выкл." if cfg["ideas"]["anonymous"] else "Анонимные идеи: вкл.",
-                    discord.ButtonStyle.secondary, anon_cb)
-
-    def access_select(self, guild, row, text, get):
-        def setter(c, v):
-            get(c)["roles"] = [r.id for r in v]
-        self.roles(guild, row, text, get(bot.store.cfg(guild.id))["roles"], setter)
-
-    def page_access(self, guild, cfg):
-        self.access_select(guild, 1, "Роли: проверяют оплату налога", lambda c: c["tax"]["access"]["review"])
-        self.access_select(guild, 2, "Роли: вносят оплату вручную", lambda c: c["tax"]["access"]["manage"])
-        self.access_select(guild, 3, "Роли: рассматривают предложения", lambda c: c["ideas"]["access"])
-
-    def page_fines(self, guild, cfg):
-        self.access_select(guild, 1, "Роли: выписывают штрафы", lambda c: c["fines"]["access"]["issue"])
-        self.access_select(guild, 2, "Роли: рассматривают штрафы", lambda c: c["fines"]["access"]["review"])
 
     def page_look(self, guild, cfg):
         for row, label, modal in ((1, "Оформление", EmbedModal), (2, "Тексты условий", RulesModal),
@@ -7124,22 +6762,119 @@ class SetupView(discord.ui.View):
         self.choice(4, "Напоминание о сборе", [(x, f"за {x} мин." if x else "выключено") for x in minutes],
                     cfg["remind"], remind)
 
-    def page_annaccess(self, guild, cfg):
-        action = self.action if self.action in dict(ACTIONS) else ACTIONS[0][0]
-        acc, name = cfg["access"][action], dict(ACTIONS)[action]
-        pick = discord.ui.Select(row=1, placeholder="Действие", options=[
-            discord.SelectOption(label=n[:100], value=a, default=a == action) for a, n in ACTIONS])
+    def page_tax(self, guild, cfg):
+        t = cfg["tax"]
 
-        async def picked(i):
-            self.action = pick.values[0]
-            await self.show(i, "annaccess")
-        pick.callback = picked
-        self.add_item(pick)
+        def source(c, v):
+            if v == "role" and not bot.intents.members:
+                return ("Для роли нужен Server Members Intent: включите его в Developer Portal "
+                        "и задайте `MEMBERS_INTENT=1` на хостинге.")
+            c["tax"]["source"] = v
+        self.choice(1, "Плательщики", [("roster", "из списка /roster"), ("role", "по роли")], t["source"], source)
+        if t["source"] == "roster" and cfg["rosters"]:
+            rosters = [(k, r["name"][:60]) for k, r in list(cfg["rosters"].items())[:25]]
+            self.choice(2, "Список", rosters, t["roster"], lambda c, v: c["tax"].__setitem__("roster", v))
+        elif t["source"] == "role":
+            self.roles(guild, 2, "Роль плательщиков", [t["role"]],
+                       lambda c, v: c["tax"].__setitem__("role", v[0].id if v else None), many=False)
+        self.channel(guild, 3, "Канал заявок на оплату", t["channel"],
+                     lambda c, v: c["tax"].__setitem__("channel", v))
+        self.channel(guild, 4, "Канал сводки (пусто — канал заявок)", t["report_channel"],
+                     lambda c, v: c["tax"].__setitem__("report_channel", v))
+
+    def page_taxmore(self, guild, cfg):
+        t = cfg["tax"]
+        self.choice(1, "Начало недели", list(enumerate(WEEKDAY_NAMES)), t["week_start"],
+                    lambda c, v: c["tax"].__setitem__("week_start", int(v)))
+
+        def toggle(c):
+            if not c["tax"]["enabled"] and tax_missing(c):
+                return "Чтобы включить учёт, задайте: " + ", ".join(tax_missing(c))
+            c["tax"]["enabled"] = not c["tax"]["enabled"]
+        self.modal_button(2, "Сумма за неделю", AmountModal)
+        self.toggle_button(2, "Выключить учёт налога" if t["enabled"] else "Включить учёт налога", toggle,
+                           "учёт налога переключён",
+                           discord.ButtonStyle.danger if t["enabled"] else discord.ButtonStyle.success)
+
+    def page_fineset(self, guild, cfg):
+        fi = cfg["fines"]
+        for key, label in (("public_reason", "Причина видна всем"), ("announce_hint", "Подсказка в объявлении"),
+                           ("notify_dm", "Уведомления в ЛС"), ("self_review", "Запрет своих штрафов")):
+            def change(c, key=key):
+                c["fines"][key] = not c["fines"][key]
+            self.toggle_button(1 if key in ("public_reason", "announce_hint") else 2,
+                               f"{label}: {'да' if fi[key] else 'нет'}", change, label,
+                               discord.ButtonStyle.success if fi[key] else discord.ButtonStyle.secondary)
+        self.modal_button(3, "Валюта и срок оплаты", FineValuesModal)
+
+    def page_ideas(self, guild, cfg):
+        self.channel(guild, 1, "Канал предложений", cfg["ideas"]["channel"],
+                     lambda c, v: c["ideas"].__setitem__("channel", v))
+        waits = sorted({0, 5, 10, 30, 60, 180, 1440, cfg["ideas"]["cooldown"]})
+        self.choice(2, "Пауза между идеями", [(x, f"{x} мин." if x else "без паузы") for x in waits],
+                    cfg["ideas"]["cooldown"], lambda c, v: c["ideas"].__setitem__("cooldown", int(v)))
+
+        def toggle(c):
+            c["ideas"]["anonymous"] = not c["ideas"]["anonymous"]
+        self.toggle_button(3, f"Анонимные: {'да' if cfg['ideas']['anonymous'] else 'нет'}", toggle,
+                           "анонимные предложения переключены", discord.ButtonStyle.secondary)
+
+    def page_style(self, guild, cfg):
+        kind = self.action if self.action in STYLE_NAMES else "success"
+        self.pick(1, "Тип сообщений", list(STYLE_NAMES.items()), kind, "style")
+        self.modal_button(2, "Цвет", lambda c: ColourModal(self, kind))
+        if kind in STYLE_SECTIONS:
+            self.modal_button(2, "Баннер", lambda c: BannerModal(self, kind))
+
+        def reset(c):
+            c["style"] = {"colours": {}, "banners": {}}
+        self.toggle_button(3, "Сбросить всё оформление", reset, "оформление сброшено", discord.ButtonStyle.danger)
+
+    def page_cleanup(self, guild, cfg):
+        target = self.action if self.action in CLEAN_TARGETS else next(iter(CLEAN_TARGETS))
+        auto = cfg["cleanup"][target]
+        self.pick(1, "Что чистить", list(CLEAN_TARGETS.items()), target, "cleanup")
+
+        def choice(row, text, options, current, run):
+            sel = discord.ui.Select(row=row, placeholder=text, options=[
+                discord.SelectOption(label=f"{text}: {n}"[:100], value=str(v), default=v == current)
+                for v, n in options])
+
+            async def cb(i):
+                await run(i, int(sel.values[0]))
+            sel.callback = cb
+            self.add_item(sel)
+
+        async def set_auto(i, every=None, keep=None):
+            every = auto["every_days"] if every is None else every
+            await cleanup_auto(i, app_commands.Choice(name=CLEAN_TARGETS[target], value=target),
+                               app_commands.Choice(name=str(every), value=every), keep)
+        choice(2, "Автоочистка", [(d, n) for d, n in FREQ_CHOICES], auto["every_days"],
+               lambda i, v: set_auto(i, every=v))
+        if auto["every_days"]:
+            keeps = sorted({0, 7, 14, 30, 90, 180, 365, auto["keep_days"]})
+            choice(3, "Хранить", [(x, f"{x} дн." if x else "ничего") for x in keeps], auto["keep_days"],
+                   lambda i, v: set_auto(i, keep=v))
+
+        async def now(i):
+            if (err := cleanup_gate(i, bot.store.cfg(i.guild_id))):
+                return await say(i, err, ephemeral=True)
+            await i.response.send_modal(CleanNowModal(target))
+        self.button(4, "Очистить сейчас", discord.ButtonStyle.danger, now)
+        self.button(4, "Подробности", discord.ButtonStyle.secondary, cleanup_status)
+        if is_creator(SimpleNamespace(id=self.user_id)):
+            self.button(4, "Чужие серверы", discord.ButtonStyle.secondary, cleanup_servers)
+            self.button(4, "Кэши хостинга", discord.ButtonStyle.secondary, cleanup_files)
+
+    def page_access(self, guild, cfg):
+        key = self.action if self.action in ACCESS_TARGETS else next(iter(ACCESS_TARGETS))
+        name, get = ACCESS_TARGETS[key]
+        acc = get(cfg)
+        self.pick(1, "Действие", [(k, v[0]) for k, v in ACCESS_TARGETS.items()], key, "access")
 
         def change_roles(c, v):
-            c["access"][action]["roles"] = [r.id for r in v]
+            get(c)["roles"] = [r.id for r in v]
         self.roles(guild, 2, "Роли с доступом", acc["roles"], change_roles)
-
         users = discord.ui.UserSelect(
             row=3, placeholder="Участники с доступом", min_values=0, max_values=25,
             disabled=len(acc["users"]) > 25, default_values=[
@@ -7147,19 +6882,148 @@ class SetupView(discord.ui.View):
 
         async def users_cb(i):
             def change(c):
-                c["access"][action]["users"] = [u.id for u in users.values]
+                get(c)["users"] = [u.id for u in users.values]
             await self.apply(i, change, f"доступ участникам: {name}")
         users.callback = users_cb
         self.add_item(users)
 
-        async def clear(i):
-            def change(c):
-                c["access"][action] = {"users": [], "roles": []}
-            await self.apply(i, change, f"список доступа очищен: {name}")
-        self.button(4, "Очистить доступ", discord.ButtonStyle.danger, clear)
+        def clear(c):
+            get(c).update(users=[], roles=[])
+        self.toggle_button(4, "Очистить доступ", clear, f"список доступа очищен: {name}", discord.ButtonStyle.danger)
+
+    # ── общие заготовки кнопок и выбора
+    def pick(self, row: int, text: str, options: list, current: str, page: str):
+        sel = discord.ui.Select(row=row, placeholder=text, options=[
+            discord.SelectOption(label=n[:100], value=k, default=k == current) for k, n in options])
+
+        async def cb(i):
+            self.action = sel.values[0]
+            await self.show(i, page)
+        sel.callback = cb
+        self.add_item(sel)
+
+    def toggle_button(self, row: int, label: str, change, log_label: str, style):
+        async def cb(i):
+            await self.apply(i, change, log_label)
+        self.button(row, label, style, cb)
+
+    def modal_button(self, row: int, label: str, modal):
+        async def cb(i):
+            cfg = bot.store.cfg(i.guild_id)
+            ok, why = ann_decision(i.user, cfg, "setup")
+            if not ok:
+                return await say(i, why, ephemeral=True)
+            await i.response.send_modal(modal(cfg) if modal not in (AmountModal, FineValuesModal) else modal(self, cfg))
+        self.button(row, label, discord.ButtonStyle.primary, cb)
 
     async def interaction_check(self, i: discord.Interaction) -> bool:
         return i.user.id == self.user_id
+
+
+class PanelModal(discord.ui.Modal):
+    """Окно панели: проверка прав, сохранение, журнал и перерисовка — в SetupView.apply."""
+    def __init__(self, panel: "SetupView", title: str):
+        super().__init__(title=title)
+        self.panel = panel
+
+    async def on_submit(self, i: discord.Interaction):
+        await self.panel.apply(i, self.change, self.title.lower())
+
+
+class AmountModal(PanelModal):
+    def __init__(self, panel, cfg):
+        super().__init__(panel, "Сумма налога")
+        self.value = discord.ui.TextInput(label="Сумма за неделю", default=str(cfg["tax"]["amount"]), max_length=10)
+        self.add_item(self.value)
+
+    def change(self, cfg):
+        raw = self.value.value.replace(" ", "")
+        if not (raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 1_000_000_000):
+            return "Сумма — целое число от 1 до 1 000 000 000."
+        cfg["tax"]["amount"] = int(raw)
+
+
+class FineValuesModal(PanelModal):
+    def __init__(self, panel, cfg):
+        super().__init__(panel, "Валюта и срок штрафов")
+        self.currency = discord.ui.TextInput(label="Подпись после суммы (пусто — без неё)", required=False,
+                                             default=cfg["fines"]["currency"], max_length=10)
+        self.days = discord.ui.TextInput(label="Срок оплаты в днях (0 — без срока)",
+                                         default=str(cfg["fines"]["due_days"]), max_length=3)
+        self.add_item(self.currency)
+        self.add_item(self.days)
+
+    def change(self, cfg):
+        raw = self.days.value.strip()
+        if not (raw.isascii() and raw.isdigit() and int(raw) <= 365):
+            return "Срок — от 0 до 365 дней."
+        cfg["fines"].update(currency=self.currency.value.strip(), due_days=int(raw))
+
+
+class ColourModal(PanelModal):
+    def __init__(self, panel, kind: str):
+        super().__init__(panel, "Цвет сообщений")
+        self.kind = kind
+        self.value = discord.ui.TextInput(label="HEX, например #E74C3C (пусто — обычный)", required=False,
+                                          max_length=7)
+        self.add_item(self.value)
+
+    def change(self, cfg):
+        value = self.value.value.strip().lstrip("#").upper()
+        if value and not _hex_ok(value):
+            return "Цвет — шесть символов HEX, например #E74C3C."
+        if value:
+            cfg["style"]["colours"][self.kind] = value
+        else:
+            cfg["style"]["colours"].pop(self.kind, None)
+
+
+class BannerModal(PanelModal):
+    def __init__(self, panel, kind: str):
+        super().__init__(panel, "Баннер раздела")
+        self.kind = kind
+        self.value = discord.ui.TextInput(label="Прямая ссылка https:// (пусто — убрать)", required=False,
+                                          max_length=400)
+        self.add_item(self.value)
+
+    def change(self, cfg):
+        url = self.value.value.strip()
+        if url and (not re.fullmatch(r"https://\S{4,500}", url)
+                    or re.match(r"https://(cdn|media)\.discordapp\.(com|net)/", url)):
+            return "Нужна постоянная прямая ссылка https://. Вложения Discord не подходят."
+        if url:
+            cfg["style"]["banners"][self.kind] = url
+        else:
+            cfg["style"]["banners"].pop(self.kind, None)
+
+
+class CleanNowModal(discord.ui.Modal):
+    def __init__(self, target: str):
+        super().__init__(title="Очистить сейчас")
+        self.target = target
+        ui = discord.ui
+        self.days = ui.Label(text="Старше скольких дней", component=ui.TextInput(required=False, max_length=4))
+        self.start = ui.Label(text="Или период: с даты ДД.ММ.ГГГГ", component=ui.TextInput(required=False, max_length=10))
+        self.end = ui.Label(text="по дату включительно", component=ui.TextInput(required=False, max_length=10))
+        self.all = ui.Label(text="Или всё за всё время", component=ui.Select(required=False, options=[
+            discord.SelectOption(label="Нет", value="no", default=True), discord.SelectOption(label="Да, всё", value="yes")]))
+        for x in (self.days, self.start, self.end, self.all):
+            self.add_item(x)
+        self.kind = None
+        if target == "journal":
+            self.kind = ui.Label(text="Только записи типа", component=ui.Select(required=False, options=[
+                discord.SelectOption(label=n, value=k) for k, n in list(KIND_NAMES.items())[:25]]))
+            self.add_item(self.kind)
+
+    async def on_submit(self, i: discord.Interaction):
+        raw = self.days.component.value.strip()
+        if raw and not (raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 3650):
+            return await say(i, "❌ Дни — от 1 до 3650.", ephemeral=True)
+        kind = self.kind.component.values[0] if self.kind and self.kind.component.values else None
+        await cleanup_now(i, app_commands.Choice(name=CLEAN_TARGETS[self.target], value=self.target),
+                          int(raw) if raw else None, self.start.component.value.strip() or None,
+                          self.end.component.value.strip() or None, "yes" in self.all.component.values,
+                          app_commands.Choice(name=KIND_NAMES[kind], value=kind) if kind else None)
 
 
 class FallbackModal(discord.ui.Modal, title="Если список пуст"):
@@ -7219,6 +7083,18 @@ async def open_setup(i: discord.Interaction, page: str = "channels"):
         return await say(i, why, ephemeral=True)
     await say(i, embed=setup_embed(i.guild, cfg, page), view=SetupView(i.guild, cfg, i.user.id, page),
               ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="style", description="Цвета и баннеры сообщений")
+@app_commands.guild_only()
+async def cmd_style(i: discord.Interaction):
+    await open_setup(i, "style")
+
+
+@bot.tree.command(name="cleanup", description="Очистка журнала и штрафов, автоочистка")
+@app_commands.guild_only()
+async def cmd_cleanup(i: discord.Interaction):
+    await open_setup(i, "cleanup")
 
 
 @bot.tree.command(name="setup", description="Пошаговая настройка бота: каналы, расписание, налог, доступы")
@@ -7528,10 +7404,10 @@ HELP_CATEGORIES = {   # ключ: (значок, название, коротк�
 _ANN = lambda u, c, name="settings": ann_decision(u, c, name)[0]
 HELP_WHO = {   # ключ: (кому доступно словами, проверка «доступно ли вам сейчас» или None, если зависит от условий)
     "all": ("всем участникам", lambda u, c: True),
-    "tax_staff": ("проверяющим оплату и вносящим вручную (`/tax access`)", lambda u, c: tax_ok(u, c, "review") or tax_ok(u, c, "manage")),
-    "ideas_staff": ("тем, кто рассматривает предложения (`/suggest access`)", lambda u, c: idea_ok(u, c)),
+    "tax_staff": ("проверяющим оплату и вносящим вручную (доступы в `/tax settings`)", lambda u, c: tax_ok(u, c, "review") or tax_ok(u, c, "manage")),
+    "ideas_staff": ("тем, кто рассматривает предложения (доступы в `/suggest settings`)", lambda u, c: idea_ok(u, c)),
     "staff_any": ("тем, кто проверяет налог, штрафы или предложения", lambda u, c: bool(dash_sections(u, c))),
-    "tax_manage": ("тем, кто вносит вручную (`/tax access`)", lambda u, c: tax_ok(u, c, "manage")),
+    "tax_manage": ("тем, кто вносит вручную (доступы в `/tax settings`)", lambda u, c: tax_ok(u, c, "manage")),
     "manager": ("управляющим (право «Управление сервером»), владельцу и создателю; при заморозке — «контролёрам»", lambda u, c: _ANN(u, c)),
     "manager_read": ("управляющим, владельцу и создателю (работает и при заморозке)", lambda u, c: _ANN(u, c, "status")),
     "send_collect": ("тем, кому выдан доступ «Досрочная отправка сбора» (и администраторам)", lambda u, c: has_access(u, c, "send_collect")),
@@ -7546,8 +7422,8 @@ HELP_WHO = {   # ключ: (кому доступно словами, прове
                          lambda u, c: is_freeze_controller(u, c) or (not frozen(c) and u.guild_permissions.administrator)),
     "viewer": ("управляющим, «контролёрам», владельцу и создателю",
                lambda u, c: is_manager(u) or is_freeze_controller(u, c) or is_creator(u)),
-    "fines_issue": ("выписывающим штрафы (`/fines access`)", lambda u, c: fines_ok(u, c, "issue")),
-    "fines_review": ("рассматривающим штрафы (`/fines access`)", lambda u, c: fines_ok(u, c, "review")),
+    "fines_issue": ("выписывающим штрафы (доступы в `/fines settings`)", lambda u, c: fines_ok(u, c, "issue")),
+    "fines_review": ("рассматривающим штрафы (доступы в `/fines settings`)", lambda u, c: fines_ok(u, c, "review")),
     "fines_staff": ("выписывающим и рассматривающим", lambda u, c: fines_ok(u, c, "issue") or fines_ok(u, c, "review")),
     "fines_edit": ("рассматривающим; выписавшему — только свой штраф на рассмотрении", None),
     "fines_owner": ("владельцу штрафа", None),
@@ -7566,16 +7442,11 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
         ('suggest my', 'Посмотреть статус своих идей и ответы.', '/suggest my', 'all'),
         ('suggest list', 'Что ещё ждёт решения.', '/suggest list', 'ideas_staff'),
         ('suggest panel', 'Оставить в канале кнопку для подачи идей.', '/suggest panel', 'manager'),
-        ('suggest settings', 'Первая настройка: канал, анонимность, пауза.',
-         '/suggest settings channel:#идеи', 'manager'),
-        ('suggest access', 'Назначить, кто отвечает на предложения.', '/suggest access target:@роль', 'manager'),
+        ('suggest settings', 'Канал, пауза и анонимность предложений.',
+         '/suggest settings', 'manager'),
     ],
     "style": [
-        ('style color', 'Подобрать цвета под вашу семью.', '/style color kind:Налог colour:#F1C40F', 'manager'),
-        ('style banner', 'Добавить картинку в карточки раздела.',
-         '/style banner section:Налог url:https://example.com/banner.png', 'manager'),
-        ('style show', 'Посмотреть, что сейчас настроено.', '/style show', 'manager'),
-        ('style reset', 'Вернуть всё как было.', '/style reset', 'manager'),
+        ('style', 'Подобрать цвета и баннеры под вашу семью.', '/style', 'manager'),
     ],
     "tax": [
         ('tax pay', 'Когда внесли деньги на счёт организации, за одну или несколько недель.',
@@ -7589,10 +7460,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/tax add user:@участник weeks:2', 'tax_manage'),
         ('tax exempt', 'Участник в отпуске или не должен платить.',
          '/tax exempt user:@участник weeks:2', 'tax_manage'),
-        ('tax settings', 'Первая настройка: плательщики, роли, ранг, канал.',
-         '/tax settings source:Список channel:#налог', 'manager'),
-        ('tax ranks', 'Указать, какие роли считаются рангами.', '/tax ranks role:@ранг', 'manager'),
-        ('tax access', 'Назначить, кто проверяет оплату.', '/tax access action:Подтверждать target:@роль', 'manager'),
+        ('tax settings', 'Плательщики, каналы, сумма и неделя.',
+         '/tax settings', 'manager'),
     ],
     "overview": [
         ('help', 'Когда не помните, какие команды есть и что они делают.',
@@ -7688,12 +7557,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/fines stats period:30 дней', 'fines_staff'),
         ('fines notify', 'Если хотите получать (или не получать) сообщения о своих штрафах в личку.',
          '/fines notify enabled:True', 'all'),
-        ('fines channel', 'Чтобы заявки на оплату и обжалование попадали в нужный канал.',
-         '/fines channel channel:#штрафы-заявки', 'fines_settings'),
-        ('fines access', 'Чтобы назначить тех, кто выписывает штрафы и рассматривает заявки.',
-         '/fines access action:Выписывать штрафы target:@Куратор', 'fines_settings'),
-        ('fines settings', 'Тонкая настройка: валюта, срок оплаты, уведомления, видимость причин.',
-         '/fines settings currency:$ due_days:3 self_review:True', 'fines_settings'),
+        ('fines settings', 'Правила, уведомления, валюта и срок штрафов.',
+         '/fines settings', 'manager'),
     ],
     "audit": [
         ('audit channel', 'Чтобы важные события дублировались в отдельный канал.',
@@ -7702,16 +7567,7 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/audit recent count:20 kind:Заморозка', 'viewer'),
     ],
     "cleanup": [
-        ('cleanup status', 'Узнать, много ли места занимают данные и пора ли чистить.',
-         '/cleanup status', 'viewer'),
-        ('cleanup now', 'Когда нужно освободить место сразу или стереть записи за период.',
-         '/cleanup now target:Журнал действий older_than_days:30', 'cleanup_settings'),
-        ('cleanup auto', 'Чтобы журнал и старые штрафы чистились сами, без напоминаний.',
-         '/cleanup auto target:Журнал действий frequency:Раз в неделю keep_days:30', 'cleanup_settings'),
-        ('cleanup servers', 'Когда бота убрали с серверов, а их данные остались в файле.',
-         '/cleanup servers', 'creator'),
-        ('cleanup files', 'Когда на хостинге мало места из-за кэшей.',
-         '/cleanup files', 'creator'),
+        ('cleanup', 'Освободить место, настроить автоочистку.', '/cleanup', 'viewer'),
     ],
     "family": [
         ('family marry', 'Для шутки, праздника или настоящей игровой свадьбы.',
