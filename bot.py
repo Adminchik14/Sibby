@@ -41,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "21.1"
+BOT_VERSION = "22.0001-alpha"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -1099,7 +1099,7 @@ class ConfirmAnnounceView(discord.ui.View):
 
 
 class PanelView(discord.ui.View):
-    """Постоянная панель с кнопками досрочной отправки. Доступ — по спискам /ann access_send_*."""
+    """Постоянная панель с кнопками досрочной отправки. Доступ — по спискам доступа из /ann settings."""
 
     def __init__(self):
         super().__init__(timeout=None)
@@ -1325,7 +1325,7 @@ def build_status(cfg: dict, guild_id: int) -> discord.Embed:
 # ───────────────────────────── команды настройки (/ann) ─────────────────────────────
 FREEZE_OPEN_ANN = {"status", "preview", "resync"}   # просмотр и диагностика — доступны управляющим и при заморозке
 ACCESS_LIST_ANN = {"send_collect", "send_announce"}  # проверяются по спискам доступа внутри самих команд
-NOT_LOGGED_ANN = FREEZE_OPEN_ANN | ACCESS_LIST_ANN   # эти команды в журнал не пишутся (access_* пишут подробнее сами)
+NOT_LOGGED_ANN = FREEZE_OPEN_ANN | ACCESS_LIST_ANN | {"settings"}   # эти команды в журнал не пишутся (access_* пишут подробнее сами)
 
 
 def ann_decision(user: discord.Member, cfg: dict, name: str, creator: bool = True):
@@ -1366,36 +1366,11 @@ ann = AnnGroup(
 )
 
 
-@ann.command(name="channels", description="Каналы: куда слать объявление и где собирать данные")
-async def cmd_channels(i: discord.Interaction, announce: discord.TextChannel, collect: discord.TextChannel):
-    cfg = bot.store.cfg(i.guild_id)
-    cfg["announce_channel"], cfg["collect_channel"] = announce.id, collect.id
-    bot.store.save()
-    await say(i, 
-        f"✅ Объявления: {announce.mention}\n✅ Сбор данных: {collect.mention}", ephemeral=True
-    )
-
-
 def tz_offset_label(zone: str) -> str:
     off = datetime.now(ZoneInfo(zone)).utcoffset() or timedelta(0)
     mins = int(off.total_seconds() // 60)
     h, m = divmod(abs(mins), 60)
     return f"UTC{'+' if mins >= 0 else '-'}{h}" + (f":{m:02d}" if m else "")
-
-
-async def tz_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    q = current.lower().strip()
-    out, seen = [], set()
-    for label, z in TZ_POPULAR:
-        if q in label.lower() or q in z.lower():
-            out.append(app_commands.Choice(name=f"{label} — {z} ({tz_offset_label(z)})", value=z))
-            seen.add(z)
-    for z in ALL_ZONES:
-        if z not in seen and q in z.lower():
-            out.append(app_commands.Choice(name=z, value=z))
-        if len(out) >= 25:
-            break
-    return out[:25]
 
 
 def server_choices(interaction: discord.Interaction, current: str,
@@ -1426,76 +1401,6 @@ async def server_ac(interaction: discord.Interaction, current: str) -> list[app_
 
 async def frozen_server_ac(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     return server_choices(interaction, current, lambda g: frozen(bot.store.cfg(g.id)))
-
-
-class TimezoneSelect(discord.ui.Select):
-    def __init__(self, current: str):
-        options = [
-            discord.SelectOption(label=f"{label} ({tz_offset_label(z)})", value=z, description=z,
-                                 default=(z == current))
-            for label, z in TZ_POPULAR
-        ]
-        super().__init__(placeholder="Выберите часовой пояс", options=options, min_values=1, max_values=1)
-
-    async def callback(self, interaction: discord.Interaction):
-        cfg = bot.store.cfg(interaction.guild_id)
-        ok, text = ann_decision(interaction.user, cfg, "timezone")   # меню могло быть открыто до заморозки
-        if not ok:
-            return await redraw(interaction, content=text, view=None)
-        cfg["tz"] = self.values[0]
-        await audit(interaction.guild, cfg, interaction.user.id, "settings", f"Часовой пояс: {self.values[0]}",
-                    is_creator(interaction.user) and not ann_decision(interaction.user, cfg, "timezone", False)[0])
-        await interaction.response.defer()
-        info = await apply_schedule_change(interaction.guild, cfg)
-        await rewrite(interaction, 
-            content=f"✅ Часовой пояс: **{cfg['tz']}** ({tz_offset_label(cfg['tz'])})\n{info}", view=None)
-
-
-class TimezoneView(discord.ui.View):
-    def __init__(self, current: str):
-        super().__init__(timeout=180)
-        self.add_item(TimezoneSelect(current))
-
-
-@ann.command(name="timezone", description="Выбрать часовой пояс из списка")
-async def cmd_timezone(i: discord.Interaction):
-    cfg = bot.store.cfg(i.guild_id)
-    await say(i, 
-        f"Сейчас: **{cfg['tz']}** ({tz_offset_label(cfg['tz'])}).\nВыберите новый часовой пояс. "
-        "Если нужного нет в списке, используйте `/ann schedule` — там параметр `tz` ищет среди всех поясов.",
-        view=TimezoneView(cfg["tz"]), ephemeral=True)
-
-
-@ann.command(name="schedule", description="День недели, время и «за сколько минут» слать сбор данных")
-@app_commands.describe(day="День недели", time="Время объявления, ЧЧ:ММ", lead="За сколько минут слать сбор данных",
-                       tz="Часовой пояс: начните вводить город или регион и выберите из списка")
-@app_commands.choices(day=[app_commands.Choice(name=n, value=n_) for n_, n in enumerate(DAYS)])
-@app_commands.autocomplete(tz=tz_autocomplete)
-async def cmd_schedule(i: discord.Interaction, day: Optional[app_commands.Choice[int]] = None,
-                       time: Optional[str] = None, lead: Optional[app_commands.Range[int, 5, 1440]] = None,
-                       tz: Optional[str] = None):
-    cfg = bot.store.cfg(i.guild_id)
-    await i.response.defer(ephemeral=True)
-    if time:
-        try:
-            h, m = parse_hhmm(time)
-        except ValueError:
-            return await follow(i, "❌ Неверное время. Нужен формат ЧЧ:ММ, например 18:00.", ephemeral=True)
-        cfg["time"] = f"{h:02d}:{m:02d}"
-    if tz:
-        if tz not in ALL_ZONES:
-            return await follow(i, 
-                "❌ Такого часового пояса нет. Выберите из подсказок или используйте `/ann timezone`.",
-                ephemeral=True)
-        cfg["tz"] = tz
-    if day is not None:
-        cfg["weekday"] = day.value
-    if lead is not None:
-        cfg["lead"] = lead
-    info = await apply_schedule_change(i.guild, cfg)
-    await follow(i, 
-        f"✅ {DAYS[cfg['weekday']]}, {cfg['time']} ({cfg['tz']}), сбор данных за {cfg['lead']} мин.\n{info}",
-        ephemeral=True)
 
 
 def _hex_ok(v: str) -> bool:
@@ -1538,7 +1443,7 @@ class EmbedModal(discord.ui.Modal, title="Оформление объявлен�
         cfg["embed_footer"] = str(self.footer).strip()
         cfg["embed_image"] = image or None
         bot.store.save()
-        await audit(i.guild, cfg, i.user.id, "settings", "Изменено оформление объявления (`/ann embed`)",
+        await audit(i.guild, cfg, i.user.id, "settings", "Изменено оформление объявления (`/ann settings`)",
                     is_creator(i.user) and not ann_decision(i.user, cfg, "embed", False)[0])
         await say(i, "✅ Оформление сохранено. Проверьте: `/ann preview`", ephemeral=True)
 
@@ -1565,93 +1470,16 @@ class RulesModal(discord.ui.Modal, title="Тексты условий"):
         cfg["rules"] = {"warn1": str(self.warn1).strip(), "warn2": str(self.warn2).strip(),
                         "nopromo": str(self.nopromo).strip()}
         bot.store.save()
-        await audit(i.guild, cfg, i.user.id, "settings", "Изменены тексты условий (`/ann rules`)",
+        await audit(i.guild, cfg, i.user.id, "settings", "Изменены тексты условий (`/ann settings`)",
                     is_creator(i.user) and not ann_decision(i.user, cfg, "rules", False)[0])
         await say(i, "✅ Тексты сохранены. Проверьте: `/ann preview`", ephemeral=True)
 
 
-@ann.command(name="embed", description="Оформление: заголовок, вступление, цвет, подпись, картинка")
-async def cmd_embed(i: discord.Interaction):
-    await i.response.send_modal(EmbedModal(bot.store.cfg(i.guild_id)))
 
 
-@ann.command(name="rules", description="Тексты условий под каждым предупреждением")
-async def cmd_rules(i: discord.Interaction):
-    await i.response.send_modal(RulesModal(bot.store.cfg(i.guild_id)))
-
-
-@ann.command(name="ping_role", description="Пинговать роль над объявлением (или перестать)")
-async def cmd_ping_role(i: discord.Interaction, role: discord.Role, enabled: bool = True):
-    lst = bot.store.cfg(i.guild_id)["ping_roles"]
-    if enabled and role.id not in lst:
-        lst.append(role.id)
-    if not enabled and role.id in lst:
-        lst.remove(role.id)
-    bot.store.save()
-    await say(i, f"✅ {role.mention}: {'пингуется' if enabled else 'не пингуется'}",
-                                  ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-
-
-@ann.command(name="fallback", description="Что подставлять в поле, если данные не внесены")
-@app_commands.choices(field=[app_commands.Choice(name=l, value=k) for k, l in FIELDS])
-async def cmd_fallback(i: discord.Interaction, field: app_commands.Choice[str], text: app_commands.Range[str, 1, 200]):
-    bot.store.cfg(i.guild_id)["fallbacks"][field.value] = text
-    bot.store.save()
-    await say(i, f"✅ «{field.name}» по умолчанию: {text}", ephemeral=True)
-
-
-# ── Доступ: по одной команде на каждое действие ──
-def _make_access_command(action: str, label: str):
-    @ann.command(name=f"access_{action}", description=f"Доступ: {label}"[:100])
-    @app_commands.describe(target="Пользователь или роль",
-                           enabled="Да — выдать доступ, нет — забрать")
-    async def _cmd(i: discord.Interaction, target: Union[discord.Member, discord.Role], enabled: bool = True):
-        cfg = bot.store.cfg(i.guild_id)
-        acc = cfg["access"][action]
-        lst = acc["roles"] if isinstance(target, discord.Role) else acc["users"]
-        if enabled and target.id not in lst:
-            lst.append(target.id)
-        if not enabled and target.id in lst:
-            lst.remove(target.id)
-        bot.store.save()
-        await audit(i.guild, cfg, i.user.id, "access",
-                    f"{label}: {target.mention} — {'доступ выдан' if enabled else 'доступ убран'}",
-                    is_creator(i.user) and not ann_decision(i.user, cfg, f"access_{action}", False)[0])
-        await say(i, 
-            f"✅ **{label}**\n{target.mention}: {'доступ выдан' if enabled else 'доступ убран'}\n"
-            f"Сейчас имеют доступ: {format_access(acc)}",
-            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-    return _cmd
-
-
-for _a, _l in ACTIONS:
-    _make_access_command(_a, _l)
-
-
-@ann.command(name="access_clear", description="Очистить список доступа действия (останутся только администраторы)")
-@app_commands.choices(action=[app_commands.Choice(name=l[:100], value=a) for a, l in ACTIONS])
-async def cmd_access_clear(i: discord.Interaction, action: app_commands.Choice[str]):
-    cfg = bot.store.cfg(i.guild_id)
-    cfg["access"][action.value] = {"users": [], "roles": []}
-    bot.store.save()
-    await audit(i.guild, cfg, i.user.id, "access", f"{action.name}: список доступа очищен",
-                is_creator(i.user) and not ann_decision(i.user, cfg, "access_clear", False)[0])
-    await say(i, f"✅ **{action.name}**: список очищен, доступ только у администраторов.",
-                                  ephemeral=True)
-
-
-@ann.command(name="use_unfixed", description="Использовать выбранное, даже если не нажали «Зафиксировать»")
-async def cmd_use_unfixed(i: discord.Interaction, enabled: bool):
-    bot.store.cfg(i.guild_id)["use_unfixed"] = enabled
-    bot.store.save()
-    await say(i, f"✅ {'Да' if enabled else 'Нет'}", ephemeral=True)
-
-
-@ann.command(name="collect_ping", description="Пинговать тех, кто вносит данные, при создании сбора")
-async def cmd_collect_ping(i: discord.Interaction, enabled: bool):
-    bot.store.cfg(i.guild_id)["collect_ping"] = enabled
-    bot.store.save()
-    await say(i, f"✅ {'Да' if enabled else 'Нет'}", ephemeral=True)
+@ann.command(name="settings", description="Настройки объявлений: каналы, расписание, вид, пинги и доступы")
+async def cmd_ann_settings(i: discord.Interaction):
+    await open_setup(i, "channels")
 
 
 @ann.command(name="status", description="Все настройки, права доступа и текущее состояние")
@@ -1715,21 +1543,6 @@ async def cmd_skip(i: discord.Interaction, cancel: bool = False):
     await follow(i, 
         f"⏭ Объявление <t:{int(target.timestamp())}:F> пропущено. Следующее: <t:{int(after.timestamp())}:F>."
         + ("\nВнесённые данные перенесены на следующее объявление." if moved else ""), ephemeral=True)
-
-
-@ann.command(name="remind", description="Напоминание о сборе данных перед объявлением")
-@app_commands.describe(minutes="За сколько минут до объявления напомнить (0 — выключить)")
-async def cmd_remind(i: discord.Interaction, minutes: app_commands.Range[int, 0, 10080]):
-    cfg = bot.store.cfg(i.guild_id)
-    if minutes and minutes >= cfg["lead"]:
-        return await say(i, 
-            f"❌ Сбор создаётся за {cfg['lead']} мин. до объявления, напоминание должно быть позже: "
-            "укажите меньшее число или увеличьте `lead` в `/ann schedule`.", ephemeral=True)
-    cfg["remind"] = minutes
-    bot.store.save()
-    await say(i, 
-        f"✅ Напомню за {minutes} мин. до объявления, если списки не зафиксированы." if minutes
-        else "✅ Напоминание выключено.", ephemeral=True)
 
 
 # ───────────────────────────── досрочная отправка, панель, диагностика ─────────────────────────────
@@ -2530,7 +2343,7 @@ async def cmd_r_unpublish(i: discord.Interaction, roster: str):
 
 # ───────────────────────────── режим заморозки (/freeze) ─────────────────────────────
 # При заморозке НИКТО (включая администраторов) не может вносить изменения, кроме тех, кому доступ выдан отдельно:
-# /ann access_*, /roster access, /roster manage_access. Создатель бота (и его команда) и владелец сервера
+# /ann settings (доступы), /roster access, /roster manage_access. Создатель бота (и его команда) и владелец сервера
 # (пока включён иммунитет) заморозкой не ограничиваются. Включить заморозку может любой администратор,
 # выключить — создатель, владелец (с иммунитетом) и «контролёры». Заморозку можно включить на срок.
 fz = app_commands.Group(name="freeze", description="Режим заморозки: запрет изменений для всех, кроме исключений",
@@ -6765,7 +6578,7 @@ async def cmd_idea_access(i: discord.Interaction, target: Union[discord.Member, 
 
 # ───────────────────────────── приветствие на новом сервере ─────────────────────────────
 WELCOME_SECTIONS = [
-    ("📣 Объявления", "Сбор списков и отправка по расписанию", ("ann schedule", "ann status")),
+    ("📣 Объявления", "Сбор списков и отправка по расписанию", ("ann settings", "ann status")),
     ("💰 Налог", "Оплата по неделям, предоплата, долги", ("tax pay", "tax me")),
     ("💳 Штрафы", "Выписка, оплата с фото, обжалование", ("fines profile", "fines issue")),
     ("📚 Составы", "Списки участников с автообновлением", ("roster create", "roster list")),
@@ -7022,6 +6835,9 @@ SETUP_PAGES = {
     "other": ("⚙️ Прочее", "Неделя, предложения и переключатели"),
     "access": ("🔑 Доступы: налог и идеи", "Кто проверяет оплату и предложения"),
     "fines": ("🔑 Доступы: штрафы", "Кто выписывает и рассматривает"),
+    "look": ("🎨 Объявление: вид", "Оформление, тексты условий и пустые поля"),
+    "pings": ("🔔 Объявление: пинги", "Кого упоминать и когда напоминать о сборе"),
+    "annaccess": ("📝 Доступы: объявления", "Кто вносит списки, фиксирует и отправляет досрочно"),
 }
 
 
@@ -7064,7 +6880,16 @@ def setup_embed(guild: discord.Guild, cfg: dict, page: str) -> discord.Embed:
                    ("Рассматривают идеи", format_access(cfg["ideas"]["access"]))],
         "fines": [("Выписывают", format_access(cfg["fines"]["access"]["issue"])),
                   ("Рассматривают", format_access(cfg["fines"]["access"]["review"]))],
-    }[page]
+        "look": lambda: [("Заголовок", cfg["embed_title"] or "нет"), ("Цвет", cfg["embed_colour"]),
+                         ("Картинка", "есть" if cfg["embed_image"] else "нет")]
+        + [(f"Если пусто «{n}»", cfg["fallbacks"][k][:100]) for k, n in FIELDS],
+        "pings": lambda: [("Роли над объявлением", " ".join(f"<@&{x}>" for x in cfg["ping_roles"]) or "нет"),
+                          ("Пинг вносящих при сборе", "да" if cfg["collect_ping"] else "нет"),
+                          ("Незафиксированные списки", "использовать" if cfg["use_unfixed"] else "не использовать"),
+                          ("Напоминание о сборе", f"за {cfg['remind']} мин." if cfg["remind"] else "выключено")],
+        "annaccess": lambda: [(n, format_access(cfg["access"][a])[:300]) for a, n in ACTIONS],
+    }
+    values = values[page]() if callable(values[page]) else values[page]
     title, about = SETUP_PAGES[page]
     todo = setup_checklist(cfg)
     e = discord.Embed(title=f"🧭 Настройка · {title}", colour=discord.Colour.from_rgb(88, 101, 242),
@@ -7075,9 +6900,10 @@ def setup_embed(guild: discord.Guild, cfg: dict, page: str) -> discord.Embed:
 
 
 class SetupView(discord.ui.View):
-    def __init__(self, guild: discord.Guild, cfg: dict, user_id: int, page: str = "channels"):
+    def __init__(self, guild: discord.Guild, cfg: dict, user_id: int, page: str = "channels",
+                 action: str = "fill_warn1"):
         super().__init__(timeout=900)
-        self.user_id, self.page = user_id, page
+        self.user_id, self.page, self.action = user_id, page, action
         nav = discord.ui.Select(row=0, placeholder="Раздел настройки", options=[
             discord.SelectOption(label=n, value=k, description=d[:100], default=k == page)
             for k, (n, d) in SETUP_PAGES.items()])
@@ -7097,7 +6923,7 @@ class SetupView(discord.ui.View):
         embed = setup_embed(i.guild, cfg, page)
         if note:
             embed.add_field(name="Обратите внимание", value=note[:1024], inline=False)
-        view = SetupView(i.guild, cfg, self.user_id, page)
+        view = SetupView(i.guild, cfg, self.user_id, page, self.action)
         if i.response.is_done():
             await rewrite(i, embed=embed, view=view)
         else:
@@ -7174,9 +7000,8 @@ class SetupView(discord.ui.View):
     def page_schedule(self, guild, cfg):
         self.choice(1, "День", list(enumerate(DAYS)), cfg["weekday"],
                     lambda c, v: c.__setitem__("weekday", int(v)), after_schedule=True)
-        leads = sorted({10, 15, 30, 60, 120, 180, 360, 720, 1440, cfg["lead"]})
-        self.choice(2, "Сбор за (мин.)", [(x, str(x)) for x in leads], cfg["lead"],
-                    lambda c, v: c.__setitem__("lead", int(v)), after_schedule=True)
+        zones = [(z, f"{label} ({tz_offset_label(z)})") for label, z in TZ_POPULAR[:25]]
+        self.choice(2, "Пояс", zones, cfg["tz"], lambda c, v: c.__setitem__("tz", v), after_schedule=True)
         hours = sorted({0, 3, 6, 12, 24, 48, 72, cfg["tax"]["remind_hours"]})
         self.choice(3, "Напоминание о налоге", [(x, f"за {x} ч." if x else "выключено") for x in hours],
                     cfg["tax"]["remind_hours"], lambda c, v: c["tax"].__setitem__("remind_hours", int(v)))
@@ -7186,7 +7011,7 @@ class SetupView(discord.ui.View):
             if not ok:
                 return await say(i, why, ephemeral=True)
             await i.response.send_modal(SetupTimeModal(self, bot.store.cfg(i.guild_id)))
-        self.button(4, "Время и часовой пояс", discord.ButtonStyle.primary, ask)
+        self.button(4, "Время, сбор и другой пояс", discord.ButtonStyle.primary, ask)
 
     def page_tax(self, guild, cfg):
         t = cfg["tax"]
@@ -7271,18 +7096,104 @@ class SetupView(discord.ui.View):
         self.access_select(guild, 1, "Роли: выписывают штрафы", lambda c: c["fines"]["access"]["issue"])
         self.access_select(guild, 2, "Роли: рассматривают штрафы", lambda c: c["fines"]["access"]["review"])
 
+    def page_look(self, guild, cfg):
+        for row, label, modal in ((1, "Оформление", EmbedModal), (2, "Тексты условий", RulesModal),
+                                  (3, "Если список пуст", FallbackModal)):
+            async def open_modal(i, modal=modal):
+                current = bot.store.cfg(i.guild_id)
+                ok, why = ann_decision(i.user, current, "setup")
+                if not ok:
+                    return await say(i, why, ephemeral=True)
+                await i.response.send_modal(modal(current))
+            self.button(row, label, discord.ButtonStyle.primary, open_modal)
+
+    def page_pings(self, guild, cfg):
+        self.roles(guild, 1, "Роли, которые пинговать над объявлением", cfg["ping_roles"],
+                   lambda c, v: c.__setitem__("ping_roles", [r.id for r in v]))
+        yes_no = [("yes", "да"), ("no", "нет")]
+        self.choice(2, "Пинг вносящих", yes_no, "yes" if cfg["collect_ping"] else "no",
+                    lambda c, v: c.__setitem__("collect_ping", v == "yes"))
+        self.choice(3, "Брать незафиксированное", yes_no, "yes" if cfg["use_unfixed"] else "no",
+                    lambda c, v: c.__setitem__("use_unfixed", v == "yes"))
+
+        def remind(c, v):
+            if int(v) and int(v) >= c["lead"]:
+                return f"Сбор создаётся за {c['lead']} мин., напоминание должно быть позже."
+            c["remind"] = int(v)
+        minutes = sorted({0, 5, 10, 15, 30, 60, 120, cfg["remind"]})
+        self.choice(4, "Напоминание о сборе", [(x, f"за {x} мин." if x else "выключено") for x in minutes],
+                    cfg["remind"], remind)
+
+    def page_annaccess(self, guild, cfg):
+        action = self.action if self.action in dict(ACTIONS) else ACTIONS[0][0]
+        acc, name = cfg["access"][action], dict(ACTIONS)[action]
+        pick = discord.ui.Select(row=1, placeholder="Действие", options=[
+            discord.SelectOption(label=n[:100], value=a, default=a == action) for a, n in ACTIONS])
+
+        async def picked(i):
+            self.action = pick.values[0]
+            await self.show(i, "annaccess")
+        pick.callback = picked
+        self.add_item(pick)
+
+        def change_roles(c, v):
+            c["access"][action]["roles"] = [r.id for r in v]
+        self.roles(guild, 2, "Роли с доступом", acc["roles"], change_roles)
+
+        users = discord.ui.UserSelect(
+            row=3, placeholder="Участники с доступом", min_values=0, max_values=25,
+            disabled=len(acc["users"]) > 25, default_values=[
+                discord.SelectDefaultValue(id=u, type=discord.SelectDefaultValueType.user) for u in acc["users"][:25]])
+
+        async def users_cb(i):
+            def change(c):
+                c["access"][action]["users"] = [u.id for u in users.values]
+            await self.apply(i, change, f"доступ участникам: {name}")
+        users.callback = users_cb
+        self.add_item(users)
+
+        async def clear(i):
+            def change(c):
+                c["access"][action] = {"users": [], "roles": []}
+            await self.apply(i, change, f"список доступа очищен: {name}")
+        self.button(4, "Очистить доступ", discord.ButtonStyle.danger, clear)
+
     async def interaction_check(self, i: discord.Interaction) -> bool:
         return i.user.id == self.user_id
 
 
+class FallbackModal(discord.ui.Modal, title="Если список пуст"):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.inputs = {}
+        for key, name in FIELDS:
+            box = discord.ui.TextInput(label=name, default=cfg["fallbacks"][key], max_length=200)
+            self.inputs[key] = box
+            self.add_item(box)
+
+    async def on_submit(self, i: discord.Interaction):
+        cfg = bot.store.cfg(i.guild_id)
+        ok, why = ann_decision(i.user, cfg, "setup")
+        if not ok:
+            return await say(i, why, ephemeral=True)
+        for key, box in self.inputs.items():
+            cfg["fallbacks"][key] = box.value.strip() or cfg["fallbacks"][key]
+        bot.store.save()
+        await audit(i.guild, cfg, i.user.id, "settings", "Изменены тексты для пустых списков",
+                    is_creator(i.user) and not ann_decision(i.user, cfg, "setup", False)[0])
+        await say(i, "✅ Тексты сохранены. Проверьте: `/ann preview`", ephemeral=True)
+
+
 class SetupTimeModal(discord.ui.Modal):
     def __init__(self, panel: SetupView, cfg: dict):
-        super().__init__(title="Время объявления")
+        super().__init__(title="Расписание")
         self.panel = panel
         self.time = discord.ui.TextInput(label="Время, ЧЧ:ММ", default=cfg["time"], max_length=5)
         self.zone = discord.ui.TextInput(label="Часовой пояс", default=cfg["tz"], max_length=40,
                                          placeholder="Например, Europe/Moscow")
+        self.lead = discord.ui.TextInput(label="Сбор за сколько минут (5–1440)", default=str(cfg["lead"]), max_length=4)
         self.add_item(self.time)
+        self.add_item(self.lead)
         self.add_item(self.zone)
 
     async def on_submit(self, i: discord.Interaction):
@@ -7293,8 +7204,12 @@ class SetupTimeModal(discord.ui.Modal):
                 return "Неверное время. Нужен формат ЧЧ:ММ, например 18:00."
             if self.zone.value.strip() not in ALL_ZONES:
                 return "Такого часового пояса нет. Пример: Europe/Moscow."
+            lead = self.lead.value.strip()
+            if not (lead.isascii() and lead.isdigit() and 5 <= int(lead) <= 1440):
+                return "Сбор можно слать за 5–1440 минут."
+            cfg["lead"] = int(lead)
             cfg["time"], cfg["tz"] = f"{h:02d}:{m:02d}", self.zone.value.strip()
-        await self.panel.apply(i, change, "время и часовой пояс", after_schedule=True)
+        await self.panel.apply(i, change, "расписание", after_schedule=True)
 
 
 async def open_setup(i: discord.Interaction, page: str = "channels"):
@@ -7689,28 +7604,10 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/me', 'all'),
     ],
     "announce": [
+        ('ann settings', 'Каналы, расписание, вид объявления, пинги, напоминание и доступы — всё в одной панели.',
+         '/ann settings', 'manager'),
         ('ann skip', 'Праздник или перерыв: пропустить ближайшее объявление, не меняя расписание.',
          '/ann skip', 'manager'),
-        ('ann remind', 'Если списки часто забывают заполнить вовремя.',
-         '/ann remind minutes:10', 'manager'),
-        ('ann channels', 'Первый шаг настройки: без каналов бот не знает, куда писать.',
-         '/ann channels announce:#объявления collect:#сбор-данных', 'manager'),
-        ('ann schedule', 'Когда меняется время объявления или сбор нужно присылать раньше или позже.',
-         '/ann schedule day:Воскресенье time:18:00 lead:30', 'manager'),
-        ('ann timezone', 'Если объявления приходят не вовремя из-за неверного часового пояса.',
-         '/ann timezone', 'manager'),
-        ('ann embed', 'Когда хотите поменять внешний вид объявления: заголовок, цвет, картинку.',
-         '/ann embed', 'manager'),
-        ('ann rules', 'Когда меняются условия предупреждений или правил штрафов.',
-         '/ann rules', 'manager'),
-        ('ann ping_role', 'Чтобы объявление заметила вся нужная роль, а не только упомянутые в списках.',
-         '/ann ping_role role:@Участники enabled:True', 'manager'),
-        ('ann fallback', 'Чтобы в объявлении не оставалось пустых полей, если списки не успели внести.',
-         '/ann fallback field:Предупреждение #1 text:Список не предоставлен', 'manager'),
-        ('ann use_unfixed', 'Если часто забывают нажать «Зафиксировать», а данные всё равно нужны в объявлении.',
-         '/ann use_unfixed enabled:True', 'manager'),
-        ('ann collect_ping', 'Чтобы ответственные сразу узнавали, что пора вносить данные.',
-         '/ann collect_ping enabled:True', 'manager'),
         ('ann preview', 'Перед отправкой: проверить текст и оформление без публикации.',
          '/ann preview', 'manager_read'),
         ('ann send_collect', 'Когда сбор нужно запустить раньше расписания, например для проверки.',
@@ -7725,22 +7622,6 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
          '/ann resync all_servers:True', 'resync'),
     ],
     "access": [
-        ('ann access_fill_warn1', 'Назначьте тех, кто ведёт список «Предупреждение #1»: роль или конкретных людей.',
-         '/ann access_fill_warn1 target:@Заместители enabled:True', 'manager'),
-        ('ann access_fill_warn2', 'Назначьте тех, кто ведёт список «Предупреждение #2».',
-         '/ann access_fill_warn2 target:@Заместители', 'manager'),
-        ('ann access_fill_nopromo', 'Назначьте тех, кто ведёт список «Без повышения».',
-         '/ann access_fill_nopromo target:@Иван', 'manager'),
-        ('ann access_lock', 'Чтобы фиксировать итог могли только доверенные люди.',
-         '/ann access_lock target:@Заместители', 'manager'),
-        ('ann access_unlock', 'Чтобы поправить уже зафиксированные списки могли только избранные.',
-         '/ann access_unlock target:@Куратор', 'manager'),
-        ('ann access_send_collect', 'Чтобы запускать сбор досрочно могли не только администраторы.',
-         '/ann access_send_collect target:@Куратор', 'manager'),
-        ('ann access_send_announce', 'Чтобы отправлять объявление досрочно могли не только администраторы.',
-         '/ann access_send_announce target:@Куратор', 'manager'),
-        ('ann access_clear', 'Когда нужно одним действием убрать всех из списка доступа действия.',
-         '/ann access_clear action:Фиксация списков', 'manager'),
     ],
     "roster": [
         ('roster create', 'Когда нужен новый состав: отдел, команда, резерв.',
@@ -7902,9 +7783,8 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
 }
 HELP_PAGE = 4
 HELP_QUICKSTART = [
-    "`/ann channels` — задайте каналы объявлений и сбора",
-    "`/ann schedule` и `/ann timezone` — день, время и часовой пояс",
-    "`/ann access_fill_warn1`, `/ann access_lock`, `/ann access_send_announce` — кто вносит и отправляет",
+    "`/ann settings` — каналы объявлений и сбора, день, время и часовой пояс",
+    "`/ann settings`, раздел «Доступы: объявления» — кто вносит и отправляет",
     "`/ann preview` — проверьте объявление, затем `/ann status` — общая картина",
 ]
 
