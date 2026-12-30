@@ -21,6 +21,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
 import time
 import urllib.error
@@ -41,7 +42,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "23.0002-alpha"
+BOT_VERSION = "24.0001-alpha"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -185,6 +186,9 @@ DEFAULTS = {
     "vacations": {"channel": None, "items": {}, "next_id": 1, "shown": []},   # отпуска (кнопка в /me)
     "digest": {"channel": None, "last": ""},      # итоги недели семьи
     "proofs": {},            # отпечатки присланных скриншотов
+    "birthdays": {"channel": None, "role": None, "hour": 10, "items": {}, "last": "", "wearing": [],
+                  "tax_free": False, "text": "Сегодня день рождения у {user}! 🎂\nСемья поздравляет и желает удачи."},
+    "giveaways": {"items": {}, "next_id": 1, "access": {"users": [], "roles": []}},
     "events": {"channel": None, "role": None, "items": {}, "next_id": 1, "stats": {},   # сборы (/event)
                "access": {"users": [], "roles": []}},
     "ideas": {               # предложения (/suggest ...)
@@ -233,6 +237,7 @@ PARTS = [
     "13_manage",     # Панели составов и создателя
     "14_help",       # Справка
     "15_events",     # Сборы: лига семей и облава
+    "16_fun",        # Дни рождения и розыгрыши
 ]
 
 
