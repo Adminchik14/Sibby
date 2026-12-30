@@ -13,6 +13,7 @@ HELP_CATEGORIES = {   # ключ: (значок, название, коротк�
     "tax": ("💰", "Налог", "Оплата и предоплата, долги, штрафные роли", discord.Colour.from_rgb(220, 170, 40)),
     "suggest": ("💡", "Предложения", "Идеи с файлами и ответы на них", discord.Colour.from_rgb(241, 196, 15)),
     "events": ("🎮", "Сборы", "Лига семей, облава и свои сборы", discord.Colour.from_rgb(230, 80, 60)),
+    "fun": ("🎁", "Праздники и розыгрыши", "Дни рождения и розыгрыши с условиями", discord.Colour.from_rgb(233, 30, 99)),
     "style": ("🎨", "Оформление", "Цвета и баннеры сообщений", discord.Colour.from_rgb(155, 89, 182)),
     "audit": ("📒", "Журнал", "Кто, когда и что менял", discord.Colour.from_rgb(150, 150, 165)),
     "cleanup": ("🧹", "Очистка хранилища", "Журнал, штрафы, кэши, автоочистка", discord.Colour.from_rgb(120, 200, 150)),
@@ -25,6 +26,7 @@ HELP_WHO = {   # ключ: (кому доступно словами, прове
     "all": ("всем участникам", lambda u, c: True),
     "tax_staff": ("проверяющим оплату и вносящим вручную (доступы в `/tax settings`)", lambda u, c: tax_ok(u, c, "review") or tax_ok(u, c, "manage")),
     "ideas_staff": ("тем, кто рассматривает предложения (доступы в `/suggest settings`)", lambda u, c: idea_ok(u, c)),
+    "gw_staff": ("организаторам розыгрышей (доступы в `/setup`)", lambda u, c: gw_ok(u, c)),
     "events_staff": ("организаторам сборов (доступы в `/setup`)", lambda u, c: event_ok(u, c)),
     "staff_any": ("тем, кто проверяет налог, штрафы или предложения", lambda u, c: bool(dash_sections(u, c))),
     "tax_manage": ("тем, кто вносит вручную (доступы в `/tax settings`)", lambda u, c: tax_ok(u, c, "manage")),
@@ -57,6 +59,10 @@ HELP_WHO = {   # ключ: (кому доступно словами, прове
 }
 
 HELP_COMMANDS = {   # категория -> [(команда, когда пригодится, пример, кто)]
+    "fun": [
+        ('birthday', 'Указать свой день рождения и посмотреть ближайшие.', '/birthday', 'all'),
+        ('giveaway', 'Разыграть приз: срок, число победителей и условия участия.', '/giveaway', 'gw_staff'),
+    ],
     "events": [
         ('event', 'Собрать людей на лигу, облаву или своё мероприятие: с местами, резервом и напоминанием.',
          '/event', 'events_staff'),
@@ -419,6 +425,7 @@ async def cmd_me(i: discord.Interaction):
     if cfg["ideas"]["channel"]:
         view.add_item(IdeaOpenButton())
     view.add_item(VacationButton("end" if my_vacation(cfg, i.user.id) else "new"))
+    view.add_item(BdayButton())
     await say(i, embed=build_me(cfg, i.user), view=view, ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
 

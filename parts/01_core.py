@@ -28,6 +28,9 @@ class Store:
             for k, v in DEFAULTS[section].items():
                 c.setdefault(section, {}).setdefault(k, copy.deepcopy(v))
         c.setdefault("proofs", {})
+        for section in ("birthdays", "giveaways"):
+            for k, v in DEFAULTS[section].items():
+                c.setdefault(section, {}).setdefault(k, copy.deepcopy(v))
         for k, v in DEFAULTS["events"].items():
             c.setdefault("events", {}).setdefault(k, copy.deepcopy(v))
         for k, v in DEFAULTS["ideas"].items():

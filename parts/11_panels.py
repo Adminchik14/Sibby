@@ -262,6 +262,7 @@ SETUP_PAGES = {
     "fineset": ("💳 Штрафы", "Правила, уведомления, валюта и срок"),
     "ideas": ("💡 Предложения", "Канал, пауза и анонимность"),
     "events": ("🎮 Сборы", "Канал и роль для сборов на лигу и облаву"),
+    "birthdays": ("🎂 Дни рождения", "Поздравления, роль именинника и подарок"),
     "style": ("🖌 Оформление", "Цвета и баннеры сообщений"),
     "cleanup": ("🧹 Очистка", "Журнал, завершённые штрафы и автоочистка"),
     "access": ("🔑 Доступы", "Кому что разрешено: выберите действие"),
@@ -274,6 +275,7 @@ ACCESS_TARGETS.update({
     "fines_review": ("Штрафы: рассматривать", lambda c: c["fines"]["access"]["review"]),
     "ideas": ("Предложения: рассматривать", lambda c: c["ideas"]["access"]),
     "events": ("Сборы: создавать и вести", lambda c: c["events"]["access"]),
+    "giveaways": ("Розыгрыши: создавать и вести", lambda c: c["giveaways"]["access"]),
 })
 
 
@@ -321,6 +323,11 @@ def setup_embed(guild: discord.Guild, cfg: dict, page: str) -> discord.Embed:
                   ("Анонимные", "разрешены" if cfg["ideas"]["anonymous"] else "запрещены")],
         "events": [("Канал", ch(cfg["events"]["channel"]) if cfg["events"]["channel"] else "где вызвана `/event`"),
                    ("Пинг роли", role(cfg["events"]["role"])), ("Организаторы", "раздел «Доступы»")],
+        "birthdays": [("Канал поздравлений", ch(cfg["birthdays"]["channel"])),
+                      ("Роль на день", role(cfg["birthdays"]["role"])),
+                      ("Час поздравления", f"{cfg['birthdays']['hour']}:00 ({cfg['tz']})"),
+                      ("Неделя без налога в подарок", "да" if cfg["birthdays"]["tax_free"] else "нет"),
+                      ("Указали дату", str(len(cfg["birthdays"]["items"])))],
         "style": lambda: [(n, ("#" + cfg["style"]["colours"][k] if k in cfg["style"]["colours"] else "обычный цвет")
                            + (" · баннер" if k in cfg["style"]["banners"] else "")) for k, n in STYLE_NAMES.items()],
         "cleanup": lambda: [("Записей в журнале", str(len(cfg["journal"])))] + [
@@ -587,6 +594,26 @@ class SetupView(discord.ui.View):
         self.roles(guild, 2, "Роль, которую пинговать", [cfg["events"]["role"]],
                    lambda c, v: c["events"].__setitem__("role", v[0].id if v else None), many=False)
 
+    def page_birthdays(self, guild, cfg):
+        data = cfg["birthdays"]
+        self.channel(guild, 1, "Канал поздравлений", data["channel"],
+                     lambda c, v: c["birthdays"].__setitem__("channel", v))
+
+        def set_role(c, v):
+            if v and not v[0].is_assignable():
+                return "Эту роль бот не сможет выдавать: поставьте роль бота выше."
+            c["birthdays"]["role"] = v[0].id if v else None
+        self.roles(guild, 2, "Роль именинника на день", [data["role"]], set_role, many=False)
+        hours = sorted({0, 8, 9, 10, 12, 15, 18, 20, data["hour"]})
+        self.choice(3, "Час", [(h, f"{h}:00") for h in hours], data["hour"],
+                    lambda c, v: c["birthdays"].__setitem__("hour", int(v)))
+        self.modal_button(4, "Текст поздравления", lambda c: BdayTextModal(self, c))
+
+        def toggle(c):
+            c["birthdays"]["tax_free"] = not c["birthdays"]["tax_free"]
+        self.toggle_button(4, f"Подарок-неделя без налога: {'да' if data['tax_free'] else 'нет'}", toggle,
+                           "подарок именинникам", discord.ButtonStyle.secondary)
+
     def page_style(self, guild, cfg):
         kind = self.action if self.action in STYLE_NAMES else "success"
         self.pick(1, "Тип сообщений", list(STYLE_NAMES.items()), kind, "style")
@@ -763,6 +790,20 @@ class BannerModal(PanelModal):
             cfg["style"]["banners"][self.kind] = url
         else:
             cfg["style"]["banners"].pop(self.kind, None)
+
+
+class BdayTextModal(PanelModal):
+    def __init__(self, panel, cfg):
+        super().__init__(panel, "Текст поздравления")
+        self.value = discord.ui.TextInput(label="{user} — упоминание именинника", style=discord.TextStyle.paragraph,
+                                          default=cfg["birthdays"]["text"], max_length=1000)
+        self.add_item(self.value)
+
+    def change(self, cfg):
+        text = self.value.value.strip()
+        if "{user}" not in text:
+            return "Оставьте в тексте {user}, чтобы было видно, кого поздравляют."
+        cfg["birthdays"]["text"] = text
 
 
 class CleanNowModal(discord.ui.Modal):
