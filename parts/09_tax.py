@@ -331,6 +331,7 @@ class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<ac
         ok, uid = self.act == "ok", q["user"]
         q.update(status="ok" if ok else "no", by=i.user.id)
         r = tax_rec(cfg, uid)
+        before = tax_state(r)
         tax_log(cfg, uid, q["weeks"], i.user.id, "ok" if ok else "no",
                 tax_coverage(cfg, uid, q["weeks"]) if ok else "")
         if not ok and r["debt"] > tax_pending(cfg, uid):
@@ -340,12 +341,15 @@ class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<ac
             tax_apply_payment(cfg, uid, q["weeks"])
         elif r["debt"] > tax_pending(cfg, uid):      # неделя уже прошла, а оплата не подтвердилась
             r["level"] = min(2, r["debt"] - tax_pending(cfg, uid))
-        bot.store.save()
+        undo = undo_save(cfg, {"kind": "tax", "key": str(self.rid), "by": i.user.id, "status": q["status"],
+                               "before": before, "after": tax_state(r), "channel": i.message.channel.id,
+                               "message": i.message.id,
+                               "income": q.get("sum", q["weeks"] * cfg["tax"]["amount"]) if ok else 0})
         await i.response.defer()
         embed = i.message.embeds[0]
         embed.colour = discord.Colour.green() if ok else discord.Colour.red()
         embed.add_field(name="Решение", value=f"{'✅ Подтверждено' if ok else '✖️ Отклонено'}: <@{i.user.id}>")
-        await i.message.edit(embed=embed, view=None)
+        await i.message.edit(embed=embed, view=undo_view(undo))
         problem = await tax_apply_roles(i.guild, cfg, uid)
         bot.store.save()
         await tax_refresh_collect(i.guild, cfg, uid)
@@ -353,7 +357,7 @@ class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<ac
                     f"Оплата налога <@{uid}> ({q['weeks']} нед.) {'подтверждена' if ok else 'отклонена'}")
         await tax_report(i.guild, cfg, [problem] if problem else [])
         member = await resolve_member(i.guild, uid)
-        if member and cfg["fines"]["notify_dm"] and uid not in cfg["fines"]["dm_off"]:
+        if member and cfg["fines"]["notify_dm"] and wants(cfg, uid, "decisions"):
             try:
                 note = tax_embed(cfg, member, i.guild_id)
                 note.title = "✅ Оплата налога подтверждена" if ok else "✖️ Оплата налога отклонена"

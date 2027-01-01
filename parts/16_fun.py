@@ -251,12 +251,20 @@ async def gw_announce(guild: discord.Guild, g: dict, winners: list, title: str):
                 pass
 
 
+gw_busy: set = set()          # (сервер, номер) — розыгрыш, по которому прямо сейчас выбирают победителей
+
+
 async def gw_finish(guild: discord.Guild, cfg: dict, n, g: dict):
-    if g["status"] != "open":
+    key = (guild.id, str(n))
+    if g["status"] not in ("open", "drawing") or key in gw_busy:
         return
-    g["status"] = "drawing"               # чтобы таймер и кнопка не провели розыгрыш дважды
+    gw_busy.add(key)                      # чтобы таймер и кнопка не провели розыгрыш дважды
+    g["status"] = "drawing"               # в этом состоянии не принимаются участники и отмена
     g["end"] = min(g["end"], int(time.time()))
-    winners = await gw_draw(guild, cfg, n, g)
+    try:
+        winners = await gw_draw(guild, cfg, n, g)
+    finally:
+        gw_busy.discard(key)              # после сбоя таймер попробует ещё раз
     g.update(status="done", winners=winners)
     bot.store.save()
     await gw_refresh(guild, n, g)
@@ -344,8 +352,15 @@ class GiveawayManage(discord.ui.View):
     async def reroll(self, i, cfg, g):
         if g["status"] != "done":
             return await say(i, "ℹ️ Перевыбрать можно только после итогов.", ephemeral=True)
-        await i.response.defer(ephemeral=True)
-        winners = await gw_draw(i.guild, cfg, self.n, g, exclude=tuple(g["winners"]))
+        key = (i.guild.id, str(self.n))
+        if key in gw_busy:
+            return await say(i, "⏳ Победители уже выбираются.", ephemeral=True)
+        gw_busy.add(key)
+        try:
+            await i.response.defer(ephemeral=True)
+            winners = await gw_draw(i.guild, cfg, self.n, g, exclude=tuple(g["winners"]))
+        finally:
+            gw_busy.discard(key)
         if not winners:
             return await follow(i, "ℹ️ Других подходящих участников нет.", ephemeral=True)
         g["winners"] = winners
@@ -476,7 +491,6 @@ async def fun_watch():
             log.exception("Дни рождения не обработаны (guild %s)", gid)
         for n, g in list(cfg["giveaways"]["items"].items()):
             if g["status"] in ("open", "drawing") and time.time() >= g["end"]:
-                g["status"] = "open"           # «drawing» остаётся только после сбоя или перезапуска
                 try:
                     await gw_finish(guild, cfg, n, g)
                 except Exception:

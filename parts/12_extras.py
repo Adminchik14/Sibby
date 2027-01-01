@@ -75,13 +75,13 @@ class VacationModal(discord.ui.Modal, title="Отпуск"):
         ch = vacation_channel(i.guild, cfg)
         if ch is None:
             return await say(i, "ℹ️ Не задан канал для заявок. Сообщите администратору.", ephemeral=True)
-        await i.response.defer(ephemeral=True)
-        data = cfg["vacations"]
+        data = cfg["vacations"]             # заявку записываем до первого ожидания: двойная отправка не пройдёт
         n = data["next_id"]
         data["next_id"] += 1
         v = {"user": i.user.id, "from": first.isoformat(), "to": last.isoformat(),
              "reason": self.reason.value.strip(), "status": "pending"}
         data["items"][str(n)] = v
+        await i.response.defer(ephemeral=True)
         e = discord.Embed(title=f"🌴 Заявка на отпуск №{n}", colour=discord.Colour.gold(),
                           description=f"<@{i.user.id}>\n📅 **{vacation_text(v)}**\n💬 {v['reason']}")
         view = discord.ui.View(timeout=None)
@@ -133,7 +133,7 @@ class VacationDecision(discord.ui.DynamicItem[discord.ui.Button], template=r"vac
             await tax_refresh_collect(i.guild, cfg, v["user"])
             await refresh_away_marks(i.guild, cfg)
         member = await resolve_member(i.guild, v["user"])
-        if member and v["user"] not in cfg["fines"]["dm_off"]:
+        if member and wants(cfg, v["user"], "decisions"):
             try:
                 await member.send(embed=card(f"{'✅ Отпуск одобрен' if ok else '✖️ Отпуск отклонён'}: "
                                              f"{vacation_text(v)} (сервер «{i.guild.name}»)", i.guild_id))
@@ -413,7 +413,7 @@ async def cmd_c_restore(i: discord.Interaction, version: str):
 
 # ───────────────────────────── история налога и живая карточка ─────────────────────────────
 TAX_HISTORY_MAX = 2000
-HISTORY_KINDS = {"ok": "✅ Оплата", "no": "✖️ Отклонено", "manual": "✏️ Вручную"}
+HISTORY_KINDS = {"ok": "✅ Оплата", "no": "✖️ Отклонено", "manual": "✏️ Вручную", "undo": "↩️ Отмена решения"}
 
 
 def tax_log(cfg: dict, uid: int, weeks: int, by: int, kind: str, covers: str = ""):

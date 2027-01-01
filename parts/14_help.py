@@ -234,7 +234,7 @@ def live_command(path: str):
 
 def live_paths() -> list:
     out = []
-    for c in bot.tree.get_commands():
+    for c in bot.tree.get_commands(type=discord.AppCommandType.chat_input):
         if isinstance(c, app_commands.Group):
             out += [f"{c.name} {sub.name}" for sub in c.commands]
         else:
@@ -349,7 +349,7 @@ async def cmd_help(i: discord.Interaction, category: app_commands.Choice[str]):
     await say(i, embed=embed, view=view, ephemeral=True)
 
 
-def build_me(cfg: dict, member: discord.Member) -> discord.Embed:
+def build_me(cfg: dict, member: discord.Member, viewer: Optional[discord.Member] = None) -> discord.Embed:
     uid = member.id
     e = discord.Embed(title=f"🪪 {member.display_name}", colour=discord.Colour.blurple())
     e.set_thumbnail(url=member.display_avatar.url)
@@ -387,7 +387,7 @@ def build_me(cfg: dict, member: discord.Member) -> discord.Embed:
     places = []
     for r in cfg["rosters"].values():
         # неопубликованный список виден только тем, у кого есть к нему доступ
-        if not (r["message_id"] or roster_can_view(member, cfg, r)):
+        if not (r["message_id"] or roster_can_view(viewer or member, cfg, r)):
             continue
         for sec in r["sections"]:
             for ent in sec["entries"]:
@@ -426,6 +426,7 @@ async def cmd_me(i: discord.Interaction):
         view.add_item(IdeaOpenButton())
     view.add_item(VacationButton("end" if my_vacation(cfg, i.user.id) else "new"))
     view.add_item(BdayButton())
+    view.add_item(NotifyButton())
     await say(i, embed=build_me(cfg, i.user), view=view, ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
 

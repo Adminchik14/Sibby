@@ -115,7 +115,7 @@ async def event_promote(guild: discord.Guild, ev: dict):
         ev["main"].append(uid)
         bot.store.save()
         member = await resolve_member(guild, uid)
-        if member:
+        if member and wants(bot.store.cfg(guild.id), uid, "events"):
             try:
                 await member.send(embed=card(f"✅ Освободилось место: вы в основном составе на «{ev['title']}», "
                                              f"старт <t:{ev['start']}:R> (сервер «{guild.name}»).", guild.id))

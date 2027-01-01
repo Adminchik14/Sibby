@@ -28,6 +28,10 @@ class Store:
             for k, v in DEFAULTS[section].items():
                 c.setdefault(section, {}).setdefault(k, copy.deepcopy(v))
         c.setdefault("proofs", {})
+        for section in ("undo", "alerts"):
+            for k, v in DEFAULTS[section].items():
+                c.setdefault(section, {}).setdefault(k, copy.deepcopy(v))
+        c.setdefault("notify_off", {})
         for section in ("birthdays", "giveaways"):
             for k, v in DEFAULTS[section].items():
                 c.setdefault(section, {}).setdefault(k, copy.deepcopy(v))

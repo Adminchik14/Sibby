@@ -286,6 +286,9 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
     def describe(cmds) -> str:
         parts = []
         for c in cmds:
+            if getattr(c, "type", None) in (discord.AppCommandType.user, discord.AppCommandType.message):
+                parts.append(f"Меню по правой кнопке: **{c.name}**")
+                continue
             subs = [o.name for o in getattr(c, "options", []) if isinstance(o, app_commands.AppCommandGroup)]
             if subs:      # саму группу Discord ссылкой не делает, только полные команды
                 links = " · ".join(cmd_mention(f"{c.name} {x}", i.guild_id) for x in subs)

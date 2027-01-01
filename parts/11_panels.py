@@ -107,7 +107,7 @@ async def tax_dm_remind(guild: discord.Guild, cfg: dict) -> int:
     sent = 0
     for uid in tax_payers(guild, cfg):
         level = tax_shortfall(cfg, uid, cycle)
-        if not level or uid in cfg["fines"]["dm_off"]:
+        if not level or not wants(cfg, uid, "tax_remind"):
             continue
         member = await resolve_member(guild, uid)
         if member is None or member.bot:
@@ -157,7 +157,7 @@ async def before_tax_watch():
 
 
 # ───────────────────────────── кабинет лидера (/dashboard) ─────────────────────────────
-DASH_BUTTONS = {"tax": ("Налог", "💰"), "report": ("Сводка", "📊"), "fines": ("Штрафы", "💳"),
+DASH_BUTTONS = {"tax": ("Налог", "💰"), "report": ("Сводка", "📊"), "rehearsal": ("Репетиция", "🎭"), "fines": ("Штрафы", "💳"),
                 "ideas": ("Предложения", "💡"), "refresh": ("Обновить", "🔄")}
 
 
@@ -199,13 +199,14 @@ def dashboard(guild: discord.Guild, cfg: dict, member: discord.Member) -> tuple:
     acts = [s for s in sections]
     if "tax" in acts:
         acts.insert(1, "report")
+        acts.insert(2, "rehearsal")
     view = discord.ui.View(timeout=None)
     for act in acts + ["refresh"]:
         view.add_item(DashButton(act))
     return e, view
 
 
-class DashButton(discord.ui.DynamicItem[discord.ui.Button], template=r"dash:(?P<act>tax|report|fines|ideas|refresh)"):
+class DashButton(discord.ui.DynamicItem[discord.ui.Button], template=r"dash:(?P<act>tax|report|rehearsal|fines|ideas|refresh)"):
     def __init__(self, act: str):
         label, emoji = DASH_BUTTONS[act]
         super().__init__(discord.ui.Button(label=label, emoji=emoji, custom_id=f"dash:{act}",
@@ -223,6 +224,8 @@ class DashButton(discord.ui.DynamicItem[discord.ui.Button], template=r"dash:(?P<
         if self.act == "refresh":
             embed, view = dashboard(i.guild, cfg, i.user)
             return await redraw(i, embed=embed, view=view)
+        if self.act == "rehearsal":
+            return await tax_rehearsal(i)
         # каждая команда сама проверяет права
         command = {"tax": cmd_tax_list, "report": cmd_tax_report, "fines": cmd_f_queue, "ideas": cmd_idea_list}
         await command[self.act].callback(i)

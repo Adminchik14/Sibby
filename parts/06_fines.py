@@ -399,6 +399,8 @@ def build_queue(guild: discord.Guild, cfg: dict, viewer: discord.Member, page: i
             view.add_item(FinePageButton(0, page - 1, "◀ Назад"))
         if page < pages - 1:
             view.add_item(FinePageButton(0, page + 1, "Вперёд ▶"))
+    if items:
+        view.add_item(BulkButton())
     return e, view
 
 
@@ -492,9 +494,12 @@ async def decide(guild: discord.Guild, cfg: dict, f: dict, actor: discord.Member
 async def finish_decision(i: discord.Interaction, cfg: dict, f: dict, act: str, note: str, in_channel: bool,
                           ctx: Optional[str] = None):
     """Применяет решение и обновляет то сообщение, из которого оно принято (карточка, очередь или профиль)."""
+    before = copy.deepcopy(f)
     await decide(i.guild, cfg, f, i.user, act, note)
+    undo = undo_save(cfg, {"kind": "fine", "key": str(f["id"]), "by": i.user.id, "before": before,
+                           "after": copy.deepcopy(fine_state(f))})
     if in_channel and f.get("req") and f["req"].get("decision"):
-        await rewrite(i, embed=request_embed(cfg, f), view=None)
+        return await rewrite(i, embed=request_embed(cfg, f), view=undo_view(undo))
     elif ctx and ctx.startswith("q"):
         embed, view = build_queue(i.guild, cfg, i.user, int(ctx[1:] or 0))
         await rewrite(i, embed=embed, view=view)
@@ -503,6 +508,8 @@ async def finish_decision(i: discord.Interaction, cfg: dict, f: dict, act: str, 
         embed, view = build_profile(i.guild, cfg, f["user"], i.user, page_of(cfg, f))
         await rewrite(i, embed=embed, view=view)
         await sync_request(i.guild, cfg, f)
+    await follow(i, f"Решение по штрафу #{f['id']} принято. Если ошиблись, его можно отменить в течение часа.",
+                 view=undo_view(undo), ephemeral=True)
 
 
 async def submit_request(guild: discord.Guild, cfg: dict, f: dict, actor: discord.Member, kind: str, text: str,
