@@ -42,7 +42,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "24.0001-alpha"
+BOT_VERSION = "24.0006-alpha"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -189,6 +189,9 @@ DEFAULTS = {
     "birthdays": {"channel": None, "role": None, "hour": 10, "items": {}, "last": "", "wearing": [],
                   "tax_free": False, "text": "Сегодня день рождения у {user}! 🎂\nСемья поздравляет и желает удачи."},
     "giveaways": {"items": {}, "next_id": 1, "access": {"users": [], "roles": []}},
+    "undo": {"items": {}, "next_id": 1},      # решения, которые ещё можно отменить
+    "alerts": {"seen": {}},                   # о каких проблемах уже сообщали
+    "notify_off": {},                         # какие личные сообщения участник отключил
     "events": {"channel": None, "role": None, "items": {}, "next_id": 1, "stats": {},   # сборы (/event)
                "access": {"users": [], "roles": []}},
     "ideas": {               # предложения (/suggest ...)
@@ -238,6 +241,9 @@ PARTS = [
     "14_help",       # Справка
     "15_events",     # Сборы: лига семей и облава
     "16_fun",        # Дни рождения и розыгрыши
+    "17_safety",     # Репетиция, отмена решений, сигналы о поломках, уведомления
+    "18_bulk",       # Решения по нескольким штрафам
+    "19_menus",      # Контекстные меню (ПКМ → Приложения)
 ]
 
 
