@@ -99,6 +99,7 @@ HELP_COMMANDS = {   # категория -> [(команда, когда при�
         ('setup', 'Первая настройка или проверка, что ещё не настроено.', '/setup', 'manager'),
         ('dashboard', 'Лидеру и проверяющим: долги, заявки и предложения в одной карточке.',
          '/dashboard', 'staff_any'),
+        ('summary', 'В личных сообщениях с ботом: ваши дела сразу по всем серверам.', '/summary', 'all'),
         ('me', 'Когда хотите разом увидеть свои штрафы, составы и семью.',
          '/me', 'all'),
     ],
@@ -342,10 +343,11 @@ class HelpPageButton(discord.ui.DynamicItem[discord.ui.Button], template=r"help:
 @app_commands.describe(category="Категория команд")
 @app_commands.choices(category=[app_commands.Choice(name=f"{em} {name}", value=key)
                                 for key, (em, name, _, _) in HELP_CATEGORIES.items()])
-@app_commands.guild_only()
-async def cmd_help(i: discord.Interaction, category: app_commands.Choice[str]):
+async def cmd_help(i: discord.Interaction, category: Optional[app_commands.Choice[str]] = None):
+    if not i.guild_id:
+        return await say(i, embed=dm_help_embed(), ephemeral=True)
     cfg = bot.store.cfg(i.guild_id)
-    embed, view = build_help(i.user, cfg, category.value, 0)
+    embed, view = build_help(i.user, cfg, category.value if category else "overview", 0)
     await say(i, embed=embed, view=view, ephemeral=True)
 
 

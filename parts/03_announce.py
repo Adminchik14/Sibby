@@ -300,6 +300,7 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
     lines = [f"Версия бота: **{BOT_VERSION}**" + (f" · сервер: **{guild.name}** (`{guild.id}`)" if remote else "")]
     try:
         bot.tree.copy_global_to(guild=guild)
+        bot.tree.remove_command("summary", guild=guild)
         synced = await bot.tree.sync(guild=guild)
         bot.guild_cmd_ids[guild.id] = {c.name: c.id for c in synced}
         lines.append(f"✅ Команды на сервере «{guild.name}» обновлены:\n{describe(synced)}")
@@ -311,13 +312,13 @@ async def cmd_resync(i: discord.Interaction, clear_global: bool = False, server_
                      "Скорее всего, бот приглашён на него без scope `applications.commands`. "
                      "Пригласите бота заново (раздел 3 README).")
     try:
-        glob = await bot.tree.fetch_commands()
+        glob = [c for c in await bot.tree.fetch_commands() if c.name not in DM_NAMES]
         lines.append(f"Глобальные команды: {', '.join('/' + c.name for c in glob) or 'нет'}")
     except discord.HTTPException as e:
         lines.append(f"Не удалось получить глобальные команды: {e}")
     if clear_global:
         try:
-            await bot.http.bulk_upsert_global_commands(bot.application_id, [])
+            await sync_global(False)
             lines.append("🧹 Глобальные команды удалены. На других серверах команды пропадут до их `/ann resync`.")
         except discord.HTTPException as e:
             lines.append(f"❌ Не удалось удалить глобальные команды: {e}")
@@ -350,8 +351,7 @@ async def resync_all(i: discord.Interaction, clear_global: bool):
         text += "\n\n⚠️ Глобальные команды не удалял, чтобы эти серверы не остались без команд."
     elif clear_global:
         try:
-            await bot.http.bulk_upsert_global_commands(bot.application_id, [])
-            bot.cmd_ids.clear()
+            await sync_global(False)
             text += "\n\n🧹 Глобальные копии удалены: дублей больше нет."
         except discord.HTTPException as e:
             text += f"\n\n❌ Не удалось удалить глобальные команды: {e}"

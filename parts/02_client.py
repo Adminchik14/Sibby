@@ -62,9 +62,8 @@ class CommunityBot(discord.Client):
             log.warning("Справка /help: %s", line)
         if not SYNC_GUILDS:
             try:
-                synced = await self.tree.sync()
-                self.cmd_ids.update({c.name: c.id for c in synced})
-                log.info("Глобальные команды синхронизированы: %s", ", ".join(c.name for c in synced))
+                await sync_global(True)
+                log.info("Глобальные команды синхронизированы: %s", ", ".join(self.cmd_ids))
             except Exception:
                 log.exception("Не удалось синхронизировать команды")
         # возвращаем к жизни кнопки/меню после перезапуска
@@ -89,6 +88,7 @@ class CommunityBot(discord.Client):
     async def sync_guild(self, guild: discord.Guild) -> bool:
         try:
             self.tree.copy_global_to(guild=guild)
+            self.tree.remove_command("summary", guild=guild)
             synced = await self.tree.sync(guild=guild)
             self.guild_cmd_ids[guild.id] = {c.name: c.id for c in synced}
             log.info("Команды синхронизированы на «%s»: %s", guild.name, ", ".join(c.name for c in synced))
@@ -103,11 +103,10 @@ class CommunityBot(discord.Client):
         if SYNC_GUILDS and not self._guilds_synced:
             self._guilds_synced = True
             results = [await self.sync_guild(g) for g in self.guilds]
-            if results and all(results):
-                try:  # убираем глобальные копии, чтобы команды не дублировались
-                    await self.http.bulk_upsert_global_commands(self.application_id, [])
-                except discord.HTTPException:
-                    log.exception("Не удалось очистить глобальные команды")
+            try:      # если все серверы обновлены, в глобальных оставляем только команды для ЛС (без дублей)
+                await sync_global(not all(results))
+            except discord.HTTPException:
+                log.exception("Не удалось обновить глобальные команды")
 
         await self.load_command_ids()
 
@@ -132,7 +131,7 @@ class CommunityBot(discord.Client):
     async def on_guild_join(self, guild: discord.Guild):
         try:
             # если глобальные команды удалены (/ann resync clear_global), новому серверу нужна своя копия
-            if SYNC_GUILDS or not await self.tree.fetch_commands():
+            if SYNC_GUILDS or not [c for c in await self.tree.fetch_commands() if c.name not in DM_NAMES]:
                 await self.sync_guild(guild)
         except discord.HTTPException:
             log.exception("Не удалось проверить команды для «%s»", guild.name)
