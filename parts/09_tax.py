@@ -33,8 +33,8 @@ def tax_exempt(cfg: dict, uid: int, cycle: str) -> bool:
     return bool(until) and (until == "forever" or cycle <= until)
 
 
-def tax_payers(guild: discord.Guild, cfg: dict) -> list:
-    """Кто обязан платить: список или роль из настроек, плюс все, у кого остался долг или снят ранг."""
+def tax_source_ids(guild: discord.Guild, cfg: dict) -> list:
+    """Участники списка или роли, выбранных плательщиками в настройках."""
     t, ids = cfg["tax"], []
     if t["source"] == "roster":
         r = cfg["rosters"].get(t["roster"] or "")
@@ -42,7 +42,16 @@ def tax_payers(guild: discord.Guild, cfg: dict) -> list:
     else:
         role = guild.get_role(t["role"] or 0)
         ids = [m.id for m in role.members if not m.bot] if role else []
-    ids += [int(u) for u, r in t["members"].items() if r.get("debt") or r.get("level")]
+    return ids
+
+
+def tax_payers(guild: discord.Guild, cfg: dict) -> list:
+    """Все, кто участвует в расчёте: плательщики из настроек, должники, а также те, у кого есть предоплата
+    или заявка на проверке, даже если их нет в списке."""
+    t = cfg["tax"]
+    ids = tax_source_ids(guild, cfg)
+    ids += [int(u) for u, r in t["members"].items() if r.get("debt") or r.get("level") or r.get("prepaid")]
+    ids += [q["user"] for q in t["requests"].values() if q["status"] == "pending"]
     return list(dict.fromkeys(ids))
 
 
@@ -461,16 +470,19 @@ async def cmd_tax_list(i: discord.Interaction):
         return await say(i, tax_deny(cfg, "review"), ephemeral=True)
     cycle = tax_cycle(cfg)
     groups = {"🔴 Не оплатили": [], "🧾 На проверке": [], "🟢 Оплачено": [], "🏖 Освобождены": []}
+    listed, outside = set(tax_source_ids(i.guild, cfg)), 0
     for uid in tax_payers(i.guild, cfg):
         r = cfg["tax"]["members"].get(str(uid), {})
+        mark = "" if uid in listed else " ⚠️"
+        outside += uid not in listed
         if tax_exempt(cfg, uid, cycle):
-            groups["🏖 Освобождены"].append(f"<@{uid}>")
+            groups["🏖 Освобождены"].append(f"<@{uid}>{mark}")
         elif tax_shortfall(cfg, uid, cycle):
-            groups["🔴 Не оплатили"].append(f"<@{uid}> (№{tax_shortfall(cfg, uid, cycle)})")
+            groups["🔴 Не оплатили"].append(f"<@{uid}> (№{tax_shortfall(cfg, uid, cycle)}){mark}")
         elif tax_pending(cfg, uid):
-            groups["🧾 На проверке"].append(f"<@{uid}>")
+            groups["🧾 На проверке"].append(f"<@{uid}>{mark}")
         else:
-            groups["🟢 Оплачено"].append(f"<@{uid}> (+{r.get('prepaid', 0)})")
+            groups["🟢 Оплачено"].append(f"<@{uid}> (+{r.get('prepaid', 0)}){mark}")
     e = discord.Embed(title=f"💰 Налог за неделю {fmt_week(cfg, datetime.fromisoformat(cycle).date())}", colour=discord.Colour.gold())
     for name, rows in groups.items():
         text, n = "", 0
@@ -481,6 +493,10 @@ async def cmd_tax_list(i: discord.Interaction):
         if n < len(rows):
             text += f"…и ещё {len(rows) - n}"
         e.add_field(name=f"{name}: {len(rows)}", value=text or "—", inline=False)
+    if outside:
+        e.add_field(name="⚠️ Не в списке плательщиков", inline=False, value=(
+            "Учтены из-за предоплаты, долга или заявки. Когда предоплата кончится, бот перестанет требовать с них "
+            "налог: добавьте их в список или роль плательщиков."))
     await say(i, embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -504,6 +520,10 @@ async def cmd_tax_add(i: discord.Interaction, user: discord.Member, weeks: app_c
     await tax_refresh_collect(i.guild, cfg, user.id)
     await audit(i.guild, cfg, i.user.id, "tax", f"Налог <@{user.id}>: вручную {weeks:+d} нед.")
     e = tax_embed(cfg, user, i.guild_id)
+    if user.id not in tax_source_ids(i.guild, cfg):
+        e.add_field(name="⚠️ Не в списке плательщиков", inline=False, value=(
+            "Добавьте участника в список или роль плательщиков (`/tax settings`), иначе после этих недель налог "
+            "с него не будут требовать."))
     e.add_field(name="✏️ Изменение", value=f"{'Зачтено' if weeks > 0 else 'Снято'} недель: **{abs(weeks)}**"
                                           + (f"\n⚠️ {problem}" if problem else ""), inline=False)
     await follow(i, embed=e, ephemeral=True)
