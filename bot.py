@@ -42,7 +42,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("discord-bot")
 
 DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-BOT_VERSION = "24.0006-alpha"
+BOT_VERSION = "24.0007-alpha"
 # SYNC_GUILDS=1 — регистрировать команды сразу на каждом сервере (появляются мгновенно),
 # а не глобально (глобальные могут появляться до часа). Нужен scope applications.commands.
 SYNC_GUILDS = os.getenv("SYNC_GUILDS", "").strip() == "1"
@@ -244,6 +244,7 @@ PARTS = [
     "17_safety",     # Репетиция, отмена решений, сигналы о поломках, уведомления
     "18_bulk",       # Решения по нескольким штрафам
     "19_menus",      # Контекстные меню (ПКМ → Приложения)
+    "20_dm",         # Личные сообщения: /summary и подсказки
 ]
 
 
