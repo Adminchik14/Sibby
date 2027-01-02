@@ -452,9 +452,12 @@ async def cmd_tax_history(i: discord.Interaction, user: Optional[discord.Member]
 
 def live_data(guild: discord.Guild, cfg: dict) -> tuple:
     cycle = tax_cycle(cfg)
-    total = paid = waiting = 0
+    total = paid = waiting = exempt = resting = debts = 0
     for uid in tax_payers(guild, cfg):
+        debts += cfg["tax"]["members"].get(str(uid), {}).get("debt", 0)    # долг остаётся и у освобождённых
         if tax_exempt(cfg, uid, cycle):
+            exempt += 1
+            resting += bool(away(cfg, uid, cycle))
             continue
         total += 1
         if not tax_shortfall(cfg, uid, cycle):
@@ -462,7 +465,7 @@ def live_data(guild: discord.Guild, cfg: dict) -> tuple:
                 waiting += 1
             else:
                 paid += 1
-    return cycle, total, paid, waiting, int(upcoming(cfg).timestamp())
+    return cycle, total, paid, waiting, int(upcoming(cfg).timestamp()), exempt, resting, debts
 
 
 def live_sig(cfg: dict, data: tuple) -> str:
@@ -471,15 +474,24 @@ def live_sig(cfg: dict, data: tuple) -> str:
 
 
 def live_view(guild: discord.Guild, cfg: dict, data: tuple) -> discord.ui.LayoutView:
-    cycle, total, paid, waiting, deadline = data
+    cycle, total, paid, waiting, deadline, exempt, resting, debts = data
+    amount = cfg["tax"]["amount"]
     share = paid / total if total else 0
     bar = "▰" * round(share * 14) + "▱" * (14 - round(share * 14))
     e = discord.Embed(title="💰 Налоговая неделя",
                       description=f"**{fmt_week(cfg, datetime.fromisoformat(cycle).date())}**\n\n"
-                                  f"{bar} **{round(share * 100)}%**",
+                                  f"{bar} **{round(share * 100)}%**\n"
+                                  f"💰 Собрано **{money(cfg, paid * amount)}** из **{money(cfg, total * amount)}**",
                       colour=style_colour(guild.id, "tax", discord.Colour.gold()))
     e.add_field(name="✅ Оплатили", value=f"{paid} из {total}" + (f" · на проверке {waiting}" if waiting else ""))
-    e.add_field(name="💵 Сумма за неделю", value=money(cfg, cfg["tax"]["amount"]))
+    e.add_field(name="💵 С человека", value=money(cfg, amount))
+    e.add_field(name="⏳ Осталось собрать", value=money(cfg, (total - paid) * amount)
+                + (f" (из них на проверке {money(cfg, waiting * amount)})" if waiting else ""))
+    if exempt:
+        e.add_field(name="🏖 Не платят на этой неделе", value=f"{exempt} чел."
+                    + (f" (в отпуске: {resting})" if resting else ""))
+    if debts:
+        e.add_field(name="🔴 Долги за прошлые недели", value=money(cfg, debts * amount))
     e.add_field(name="⏰ Объявление", value=f"<t:{deadline}:f> (<t:{deadline}:R>)")
     e.set_footer(text="Карточка обновляется сама")
     return boxed(style_section(e, guild.id, "tax", recolour=False), [TaxMenuButton("pay"), TaxMenuButton("me")])

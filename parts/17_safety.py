@@ -105,7 +105,7 @@ async def undo_tax(i: discord.Interaction, cfg: dict, u: dict) -> Optional[str]:
             view = discord.ui.View(timeout=None)
             view.add_item(TaxButton("ok", int(u["key"])))
             view.add_item(TaxButton("no", int(u["key"])))
-            await message.edit(embed=embed, view=view)
+            await message.edit(embed=keep_proof(embed, message), view=view)
         except discord.HTTPException:
             log.warning("Карточка оплаты не восстановлена (guild %s)", i.guild.id)
     await audit(i.guild, cfg, i.user.id, "tax", f"Отменено решение по оплате налога №{u['key']} (<@{uid}>)")

@@ -183,6 +183,18 @@ async def notify(guild: discord.Guild, cfg: dict, f: dict, event: str) -> str:
 
 
 # ── карточки заявок в общем канале
+def attachment_ref(url: str) -> str:
+    """Картинка из вложения того же сообщения. По прямой ссылке Discord показал бы файл ещё и отдельно."""
+    return "attachment://" + url.split("?")[0].rsplit("/", 1)[-1]
+
+
+def keep_proof(embed: discord.Embed, message) -> discord.Embed:
+    """Перед правкой карточки возвращает привязку картинки к вложению."""
+    if message.attachments:
+        embed.set_image(url=attachment_ref(message.attachments[0].filename))
+    return embed
+
+
 def request_embed(cfg: dict, f: dict, req: Optional[dict] = None) -> discord.Embed:
     req = req or f["req"]
     pay = req["kind"] == "payment"
@@ -197,7 +209,7 @@ def request_embed(cfg: dict, f: dict, req: Optional[dict] = None) -> discord.Emb
     if req.get("text"):
         e.add_field(name="Комментарий" if pay else "Доводы участника", value=req["text"][:1024], inline=False)
     if req.get("proof_url"):
-        e.set_image(url=req["proof_url"])
+        e.set_image(url=attachment_ref(req["proof_url"]))
     if dec:
         e.add_field(name="Решение", value=f"{dec['text']} — <@{dec['by']}> · <t:{dec['ts']}:f>", inline=False)
     else:
@@ -546,8 +558,6 @@ async def submit_request(guild: discord.Guild, cfg: dict, f: dict, actor: discor
     req["message"] = msg.id
     if digest:
         proof_save(cfg, digest, actor.id, msg.jump_url)
-    if msg.attachments:
-        req["proof_url"] = msg.attachments[0].url
     f["req"] = req
     f["status"] = "payment" if kind == "payment" else "appeal"
     f["note"] = ""

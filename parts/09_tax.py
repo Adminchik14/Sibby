@@ -349,7 +349,7 @@ class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<ac
         embed = i.message.embeds[0]
         embed.colour = discord.Colour.green() if ok else discord.Colour.red()
         embed.add_field(name="Решение", value=f"{'✅ Подтверждено' if ok else '✖️ Отклонено'}: <@{i.user.id}>")
-        await i.message.edit(embed=embed, view=undo_view(undo))
+        await i.message.edit(embed=keep_proof(embed, i.message), view=undo_view(undo))
         problem = await tax_apply_roles(i.guild, cfg, uid)
         bot.store.save()
         await tax_refresh_collect(i.guild, cfg, uid)
@@ -400,8 +400,10 @@ async def submit_tax(i: discord.Interaction, weeks: int, proof: discord.Attachme
         digest, seen = await proof_check(cfg, proof)
         if seen:
             e.add_field(name="⚠️ Повторный скриншот", value=proof_warning(seen), inline=False)
-        file = await proof.to_file()
-        e.set_image(url=f"attachment://{file.filename}")
+        ext = proof.filename.rsplit(".", 1)[-1].lower()
+        name = f"tax-{rid}.{ext if ext in ('png', 'jpg', 'jpeg', 'gif', 'webp') else 'png'}"
+        file = discord.File(io.BytesIO(await proof.read()), filename=name)
+        e.set_image(url=f"attachment://{name}")
         acc = t["access"]["review"]
         ping = " ".join([f"<@&{r}>" for r in acc["roles"]] + [f"<@{u}>" for u in acc["users"]])
         msg = await ch.send(ping or None, embed=e, file=file, view=view,
