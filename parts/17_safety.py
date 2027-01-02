@@ -97,15 +97,17 @@ async def undo_tax(i: discord.Interaction, cfg: dict, u: dict) -> Optional[str]:
     ch = i.guild.get_channel(u["channel"])
     if ch:
         try:
-            message = await ch.fetch_message(u["message"])
-            embed = message.embeds[0]
-            embed.colour = discord.Colour.gold()
-            if embed.fields and embed.fields[-1].name == "Решение":
-                embed.remove_field(len(embed.fields) - 1)
-            view = discord.ui.View(timeout=None)
-            view.add_item(TaxButton("ok", int(u["key"])))
-            view.add_item(TaxButton("no", int(u["key"])))
-            await message.edit(embed=keep_proof(embed, message), view=view)
+            view = tax_request_buttons(int(u["key"]))
+            if q.get("v2"):
+                await ch.get_partial_message(u["message"]).edit(
+                    view=tax_request_card(cfg, u["key"], q, view), allowed_mentions=discord.AllowedMentions.none())
+            else:
+                message = await ch.fetch_message(u["message"])
+                embed = message.embeds[0]
+                embed.colour = discord.Colour.gold()
+                if embed.fields and embed.fields[-1].name == "Решение":
+                    embed.remove_field(len(embed.fields) - 1)
+                await message.edit(embed=keep_proof(embed, message), view=view)
         except discord.HTTPException:
             log.warning("Карточка оплаты не восстановлена (guild %s)", i.guild.id)
     await audit(i.guild, cfg, i.user.id, "tax", f"Отменено решение по оплате налога №{u['key']} (<@{uid}>)")
@@ -124,8 +126,9 @@ async def undo_fine(i: discord.Interaction, cfg: dict, u: dict) -> Optional[str]
     ch = i.guild.get_channel(req["channel"]) if req else None
     if ch and req.get("message") and not req.get("decision"):
         try:
-            await ch.get_partial_message(req["message"]).edit(embed=request_embed(cfg, f),
-                                                              view=request_view(f["id"], req["kind"]))
+            await ch.get_partial_message(req["message"]).edit(
+                **request_card(cfg, f, req, request_view(f["id"], req["kind"])),
+                allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             log.warning("Карточка штрафа не восстановлена (guild %s)", i.guild.id)
     member = await resolve_member(i.guild, f["user"])

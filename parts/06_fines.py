@@ -232,6 +232,15 @@ def request_view(fid: int, kind: str) -> discord.ui.View:
     return v
 
 
+def request_card(cfg: dict, f: dict, req: dict, view: Optional[discord.ui.View]) -> dict:
+    """Аргументы отправки или правки карточки заявки. С картинкой это карточка нового формата (Components V2):
+    в ней файл виден только там, куда вставлен, и не дублируется после правки."""
+    embed = request_embed(cfg, f, req)
+    if not req.get("v2"):
+        return {"embed": embed, "view": view}
+    return {"view": boxed(embed, list(view.children) if view else [], req.get("top"))}
+
+
 async def sync_request(guild: discord.Guild, cfg: dict, f: dict):
     """Обновляет карточку заявки в канале после решения, принятого не из самой карточки."""
     req = f.get("req")
@@ -239,7 +248,8 @@ async def sync_request(guild: discord.Guild, cfg: dict, f: dict):
     if ch is None or not req.get("message"):
         return
     try:
-        await ch.get_partial_message(req["message"]).edit(embed=request_embed(cfg, f), view=None)
+        await ch.get_partial_message(req["message"]).edit(**request_card(cfg, f, req, None),
+                                                         allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException:
         pass
 
@@ -511,7 +521,8 @@ async def finish_decision(i: discord.Interaction, cfg: dict, f: dict, act: str, 
     undo = undo_save(cfg, {"kind": "fine", "key": str(f["id"]), "by": i.user.id, "before": before,
                            "after": copy.deepcopy(fine_state(f))})
     if in_channel and f.get("req") and f["req"].get("decision"):
-        return await rewrite(i, embed=request_embed(cfg, f), view=undo_view(undo))
+        return await rewrite(i, **request_card(cfg, f, f["req"], undo_view(undo)),
+                             allowed_mentions=discord.AllowedMentions.none())
     elif ctx and ctx.startswith("q"):
         embed, view = build_queue(i.guild, cfg, i.user, int(ctx[1:] or 0))
         await rewrite(i, embed=embed, view=view)
@@ -548,9 +559,15 @@ async def submit_request(guild: discord.Guild, cfg: dict, f: dict, actor: discor
     head = ("💳 Новая оплата штрафа" if kind == "payment" else "⚖️ Новое обжалование штрафа")
     content = f"{pings}\n{head} #{f['id']}" if pings else f"{head} #{f['id']} (уполномоченные не заданы: `/fines settings`)"
     try:
-        msg = await ch.send(content=content, embed=request_embed(cfg, f, req), file=file or discord.utils.MISSING,
-                            view=request_view(f["id"], kind),
-                            allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+        if file:
+            req.update(v2=True, top=content)
+            card_args = request_card(cfg, f, req, request_view(f["id"], kind))
+        else:
+            card_args = {"content": content, **request_card(cfg, f, req, request_view(f["id"], kind))}
+        # в новой карточке пингуются только проверяющие: сам участник упомянут внутри без пинга
+        acc = cfg["fines"]["access"]["review"]
+        msg = await ch.send(**card_args, file=file or discord.utils.MISSING, allowed_mentions=discord.AllowedMentions(
+            users=[discord.Object(u) for u in acc["users"]], roles=True))
     except discord.Forbidden:
         raise FineError("У бота нет прав писать в канал заявок.")
     except discord.HTTPException as e:

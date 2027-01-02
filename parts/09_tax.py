@@ -346,10 +346,14 @@ class TaxButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tax:(?P<ac
                                "message": i.message.id,
                                "income": q.get("sum", q["weeks"] * cfg["tax"]["amount"]) if ok else 0})
         await i.response.defer()
-        embed = i.message.embeds[0]
-        embed.colour = discord.Colour.green() if ok else discord.Colour.red()
-        embed.add_field(name="Решение", value=f"{'✅ Подтверждено' if ok else '✖️ Отклонено'}: <@{i.user.id}>")
-        await i.message.edit(embed=keep_proof(embed, i.message), view=undo_view(undo))
+        if q.get("v2"):
+            await i.message.edit(view=tax_request_card(cfg, self.rid, q, undo_view(undo)),
+                                 allowed_mentions=discord.AllowedMentions.none())
+        else:                               # заявки, отправленные до обновления
+            embed = i.message.embeds[0]
+            embed.colour = discord.Colour.green() if ok else discord.Colour.red()
+            embed.add_field(name="Решение", value=f"{'✅ Подтверждено' if ok else '✖️ Отклонено'}: <@{i.user.id}>")
+            await i.message.edit(embed=keep_proof(embed, i.message), view=undo_view(undo))
         problem = await tax_apply_roles(i.guild, cfg, uid)
         bot.store.save()
         await tax_refresh_collect(i.guild, cfg, uid)
@@ -374,6 +378,32 @@ async def cmd_tax_pay(i: discord.Interaction, weeks: app_commands.Range[int, 1, 
     await submit_tax(i, weeks, proof, comment)
 
 
+def tax_request_embed(cfg: dict, rid, q: dict) -> discord.Embed:
+    state = q["status"]
+    colour = {"ok": discord.Colour.green(), "no": discord.Colour.red()}.get(state, discord.Colour.gold())
+    e = discord.Embed(title=f"💰 Оплата налога №{rid}", colour=colour, description=(
+        f"<@{q['user']}>\n**{q['weeks']} нед. · {money(cfg, q['sum'])}**\n📅 Закроет: {q['covers']}"
+        + (f"\n💬 {q['comment']}" if q["comment"] else "")))
+    if q["warning"]:
+        e.add_field(name="⚠️ Повторный скриншот", value=q["warning"], inline=False)
+    if state != "pending":
+        e.add_field(name="Решение", value=f"{'✅ Подтверждено' if state == 'ok' else '✖️ Отклонено'}: <@{q['by']}>")
+    e.set_image(url=f"attachment://{q['file']}")
+    return e
+
+
+def tax_request_card(cfg: dict, rid, q: dict, view: discord.ui.View) -> discord.ui.LayoutView:
+    """Карточка заявки с картинкой внутри (Components V2)."""
+    return boxed(tax_request_embed(cfg, rid, q), list(view.children), q["ping"])
+
+
+def tax_request_buttons(rid: int) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(TaxButton("ok", rid))
+    view.add_item(TaxButton("no", rid))
+    return view
+
+
 async def submit_tax(i: discord.Interaction, weeks: int, proof: discord.Attachment, comment: Optional[str]):
     cfg = bot.store.cfg(i.guild_id)
     t = cfg["tax"]
@@ -390,29 +420,23 @@ async def submit_tax(i: discord.Interaction, weeks: int, proof: discord.Attachme
     covers = tax_coverage(cfg, i.user.id, weeks, tax_pending(cfg, i.user.id))
     rid = t["next_id"]
     t["next_id"] += 1
-    e = discord.Embed(title=f"💰 Оплата налога №{rid}", colour=discord.Colour.gold(),
-                      description=f"<@{i.user.id}>\n**{weeks} нед. · {money(cfg, weeks * t['amount'])}**"
-                                  + f"\n📅 Закроет: {covers}" + (f"\n💬 {comment}" if comment else ""))
-    view = discord.ui.View(timeout=None)
-    view.add_item(TaxButton("ok", rid))
-    view.add_item(TaxButton("no", rid))
     try:
         digest, seen = await proof_check(cfg, proof)
-        if seen:
-            e.add_field(name="⚠️ Повторный скриншот", value=proof_warning(seen), inline=False)
         ext = proof.filename.rsplit(".", 1)[-1].lower()
         name = f"tax-{rid}.{ext if ext in ('png', 'jpg', 'jpeg', 'gif', 'webp') else 'png'}"
         file = discord.File(io.BytesIO(await proof.read()), filename=name)
-        e.set_image(url=f"attachment://{name}")
         acc = t["access"]["review"]
         ping = " ".join([f"<@&{r}>" for r in acc["roles"]] + [f"<@{u}>" for u in acc["users"]])
-        msg = await ch.send(ping or None, embed=e, file=file, view=view,
-                      allowed_mentions=discord.AllowedMentions(roles=True, users=True))
+        q = {"user": i.user.id, "weeks": weeks, "status": "pending", "ts": int(time.time()),
+             "sum": weeks * t["amount"], "v2": True, "covers": covers, "comment": comment, "file": name,
+             "warning": proof_warning(seen) if seen else None, "ping": ping or None}
+        msg = await ch.send(view=tax_request_card(cfg, rid, q, tax_request_buttons(rid)), file=file,
+                            allowed_mentions=discord.AllowedMentions(
+                                roles=True, users=[discord.Object(u) for u in acc["users"]]))
     except discord.HTTPException as ex:
         return await follow(i, f"❌ Не удалось отправить заявку: {ex}", ephemeral=True)
     proof_save(cfg, digest, i.user.id, msg.jump_url)
-    t["requests"][str(rid)] = {"user": i.user.id, "weeks": weeks, "status": "pending", "ts": int(time.time()),
-                               "sum": weeks * t["amount"]}
+    t["requests"][str(rid)] = q
     done = [k for k, q in t["requests"].items() if q["status"] != "pending"]
     for k in done[:-TAX_MAX_REQUESTS]:
         del t["requests"][k]
